@@ -8,7 +8,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, ToSpan},
-    widgets::{Block, Clear, Paragraph, Tabs},
+    widgets::{Block, Paragraph, Tabs},
     Frame,
 };
 
@@ -26,7 +26,7 @@ use super::{
     dialog::Dialog,
     event::{Callback, EventResult},
     util::{key_event_to_code, MousePosition, RectContainsPoint},
-    widget::{ErrorTheme, Widget, WidgetTrait},
+    widget::{ErrorTheme, StyledClear, Widget, WidgetTrait},
     Tab,
 };
 
@@ -607,7 +607,7 @@ impl Window<'_> {
         let line =
             Line::from(format!("[{}] {}", error.source, message)).style(self.error_theme.style);
 
-        f.render_widget(Clear, line_area);
+        f.render_widget(StyledClear::new(self.base_style), line_area);
         f.render_widget(Paragraph::new(line), line_area);
     }
 
@@ -834,7 +834,7 @@ mod tests {
         );
 
         let top_row = row_string(buffer, 0, 40);
-        assert_eq!(top_row.contains("[Context]"), false);
+        assert!(!top_row.contains("[Context]"));
     }
 
     #[test]
@@ -891,21 +891,22 @@ mod tests {
 
         let error = window.status_error().unwrap();
         assert_eq!(error.message, "second");
-        assert_eq!(matches!(error.source, ErrorSource::Namespace), true);
+        assert!(matches!(error.source, ErrorSource::Namespace));
     }
 
     #[test]
     fn 表示時間を過ぎたエラーはクリアされる() {
-        let mut window = Window::default();
-
-        window.status_error = Some((
-            NotifyError::new(ErrorSource::Context, "expired"),
-            Instant::now() - STATUS_ERROR_DISPLAY_DURATION - Duration::from_secs(1),
-        ));
+        let mut window = Window {
+            status_error: Some((
+                NotifyError::new(ErrorSource::Context, "expired"),
+                Instant::now() - STATUS_ERROR_DISPLAY_DURATION - Duration::from_secs(1),
+            )),
+            ..Window::default()
+        };
 
         window.expire_status_error();
 
-        assert_eq!(window.status_error().is_none(), true);
+        assert!(window.status_error().is_none());
     }
 
     #[test]
@@ -916,6 +917,6 @@ mod tests {
 
         window.expire_status_error();
 
-        assert_eq!(window.status_error().is_some(), true);
+        assert!(window.status_error().is_some());
     }
 }
