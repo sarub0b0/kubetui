@@ -135,6 +135,38 @@ async fn fetch_all_namespaces(client: KubeClient) -> Result<Vec<String>> {
     Ok(ns_list.iter().map(|ns| ns.name_any()).collect())
 }
 
+/// Builds the user-facing message for a failed context switch.
+///
+/// Exec-auth failures from kube-rs embed the whole command invocation
+/// (including the `KUBERNETES_EXEC_INFO` blob) and a debug-formatted
+/// `std::process::Output`, which is unreadable in the UI. When the failure
+/// comes from an exec plugin, surface only the plugin's stderr, since that
+/// is where plugins print the actionable message (e.g. "please run
+/// `gcloud auth login`"). Anything else falls back to the anyhow error chain.
+fn context_switch_error_message(context: &str, err: &anyhow::Error) -> String {
+    match exec_error_stderr(err) {
+        Some(stderr) => format!("Failed to switch to context \"{context}\": {stderr}"),
+        None => format!("Failed to switch to context \"{context}\": {err:#}"),
+    }
+}
+
+fn exec_error_stderr(err: &anyhow::Error) -> Option<String> {
+    for cause in err.chain() {
+        if let Some(kube::Error::Auth(kube::client::AuthError::AuthExecRun { out, .. })) =
+            cause.downcast_ref::<kube::Error>()
+        {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stderr = stderr.trim();
+
+            if !stderr.is_empty() {
+                return Some(stderr.to_string());
+            }
+        }
+    }
+
+    None
+}
+
 #[derive(Clone)]
 pub struct ChangedContext {
     /// 切り替え後のコンテキスト
@@ -245,11 +277,36 @@ impl KubeController {
 
         let mut override_namespaces: Option<Vec<String>> = None;
 
+        // Context we were running on before the latest switch request.
+        // Used to roll back when building the client for the new context fails
+        // (e.g. expired exec-auth credentials). `None` until the first switch,
+        // so startup failures remain fatal.
+        let mut previous_context: Option<String> = None;
+
         loop {
-            store
-                .ensure_context(&kubeconfig, &context)
-                .await
-                .context("Failed to initialize context")?;
+            if let Err(err) = store.ensure_context(&kubeconfig, &context).await {
+                match previous_context.take() {
+                    Some(prev) => {
+                        let err =
+                            err.context(format!("Failed to initialize context \"{context}\""));
+
+                        logger!(warn, "{}", err);
+
+                        let _ = tx.send(Message::Error(NotifyError::new(
+                            ErrorSource::Context,
+                            context_switch_error_message(&context, &err),
+                        )));
+
+                        context = prev;
+                        override_namespaces = None;
+
+                        continue;
+                    }
+                    None => {
+                        return Err(err).context("Failed to initialize context");
+                    }
+                }
+            }
 
             let KubeState {
                 client,
@@ -446,7 +503,7 @@ impl KubeController {
                         ),
                     );
 
-                    context = target_context;
+                    previous_context = Some(std::mem::replace(&mut context, target_context));
 
                     if let Some(ns) = target_namespaces {
                         override_namespaces = Some(ns);
@@ -1043,6 +1100,87 @@ mod tests {
 
                 assert_eq!(context.is_err(), true);
             }
+        }
+    }
+
+    mod context_switch_error_message {
+        use super::*;
+
+        fn exec_auth_error(stderr: &str) -> anyhow::Error {
+            let script = format!("echo '{stderr}' >&2; exit 1");
+
+            let out = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+
+            let auth_error = kube::client::AuthError::AuthExecRun {
+                cmd: "sh -c ...".to_string(),
+                status: out.status,
+                out,
+            };
+
+            anyhow::Error::from(kube::Error::Auth(auth_error))
+                .context("Failed to initialize context \"broken\"")
+        }
+
+        #[test]
+        fn execエラーのときプラグインのstderrだけを含む() {
+            let err = exec_auth_error("ERROR: credentials expired, please login again");
+
+            let actual = context_switch_error_message("broken", &err);
+
+            assert_eq!(
+                actual,
+                "Failed to switch to context \"broken\": ERROR: credentials expired, please login again"
+            );
+        }
+
+        #[test]
+        fn execエラーのときコマンド文字列やデバッグ出力を含まない() {
+            let err = exec_auth_error("some error");
+
+            let actual = context_switch_error_message("broken", &err);
+
+            assert_eq!(actual.contains("KUBERNETES_EXEC_INFO"), false);
+            assert_eq!(actual.contains("ExitStatus"), false);
+            assert_eq!(actual.contains("stdout"), false);
+        }
+
+        #[test]
+        fn execエラー以外のときエラーチェーンにフォールバックする() {
+            let err = anyhow::anyhow!("certificate verify failed")
+                .context("Failed to initialize context \"broken\"");
+
+            let actual = context_switch_error_message("broken", &err);
+
+            assert_eq!(
+                actual,
+                "Failed to switch to context \"broken\": Failed to initialize context \"broken\": certificate verify failed"
+            );
+        }
+
+        #[test]
+        fn stderrが空のときエラーチェーンにフォールバックする() {
+            let out = std::process::Command::new("sh")
+                .args(["-c", "exit 1"])
+                .output()
+                .unwrap();
+
+            let auth_error = kube::client::AuthError::AuthExecRun {
+                cmd: "sh -c ...".to_string(),
+                status: out.status,
+                out,
+            };
+
+            let err = anyhow::Error::from(kube::Error::Auth(auth_error));
+
+            let actual = context_switch_error_message("broken", &err);
+
+            assert_eq!(
+                actual.starts_with("Failed to switch to context \"broken\": auth error: "),
+                true
+            );
         }
     }
 }

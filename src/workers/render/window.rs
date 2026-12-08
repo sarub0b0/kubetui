@@ -221,6 +221,8 @@ impl WindowInit {
 
         let builder = builder.base_style(self.theme.base);
 
+        let builder = builder.error_theme(self.theme.component.clone().into());
+
         builder.build()
     }
 
