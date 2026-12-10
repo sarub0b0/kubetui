@@ -50,6 +50,20 @@ impl SelectItems {
         self.items.values_mut().for_each(|v| *v = true);
     }
 
+    /// Replaces the selection with the given items.
+    ///
+    /// Clears every item first, then marks the given items as selected.
+    /// Items absent from the list are still added as selected. Useful when
+    /// the selection alone must be restored exactly before the list is
+    /// refetched, such as when restoring after a context switch.
+    pub fn replace_selected(&mut self, selected: Vec<LiteralItem>) {
+        self.items.values_mut().for_each(|v| *v = false);
+
+        for item in selected {
+            self.items.insert(item, true);
+        }
+    }
+
     pub fn unselect_all(&mut self) {
         self.items.values_mut().for_each(|v| *v = false);
     }
@@ -152,6 +166,76 @@ mod tests {
         ]);
 
         let expected: Vec<LiteralItem> = vec!["Item 2".to_string().into()];
+
+        assert_eq!(items.selected_items(), expected);
+    }
+
+    #[test]
+    fn replace_selected_clears_previous_selection() {
+        let mut items = SelectItems::default();
+
+        items.update_items([
+            "Item 0".to_string(),
+            "Item 1".to_string(),
+            "Item 2".to_string(),
+        ]);
+
+        items.select(&"Item 0".to_string().into());
+        items.select(&"Item 1".to_string().into());
+
+        items.replace_selected(vec!["Item 2".to_string().into()]);
+
+        let expected: Vec<LiteralItem> = vec!["Item 2".to_string().into()];
+
+        assert_eq!(items.selected_items(), expected);
+    }
+
+    #[test]
+    fn replace_selected_adds_items_not_in_the_list() {
+        let mut items = SelectItems::default();
+
+        items.update_items(["Item 0".to_string(), "Item 1".to_string()]);
+
+        // Items not yet present in the list are still added as selected
+        items.replace_selected(vec!["Item 9".to_string().into()]);
+
+        let expected: Vec<LiteralItem> = vec!["Item 9".to_string().into()];
+
+        assert_eq!(items.selected_items(), expected);
+    }
+
+    #[test]
+    fn replace_selected_with_empty_vec_clears_selection() {
+        let mut items = SelectItems::default();
+
+        items.update_items(["Item 0".to_string(), "Item 1".to_string()]);
+
+        items.select(&"Item 0".to_string().into());
+
+        items.replace_selected(vec![]);
+
+        assert!(items.selected_items().is_empty());
+    }
+
+    #[test]
+    fn replaced_selection_survives_update_items() {
+        let mut items = SelectItems::default();
+
+        // Restore the selection while the list is still empty
+        items.replace_selected(vec![
+            "Item 1".to_string().into(),
+            "Item 2".to_string().into(),
+        ]);
+
+        // Opening the dialog replaces the items with the fresh list. Items
+        // present in the list keep their selection; absent ones are dropped.
+        items.update_items([
+            "Item 0".to_string(),
+            "Item 1".to_string(),
+            "Item 3".to_string(),
+        ]);
+
+        let expected: Vec<LiteralItem> = vec!["Item 1".to_string().into()];
 
         assert_eq!(items.selected_items(), expected);
     }

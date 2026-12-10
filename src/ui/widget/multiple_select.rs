@@ -203,6 +203,10 @@ impl MultipleSelect<'_> {
         self.select_form.select_all();
     }
 
+    pub fn replace_selected_items(&mut self, items: Vec<LiteralItem>) {
+        self.select_form.replace_selected_items(items);
+    }
+
     pub fn clear_mouse_over(&mut self) {
         self.select_form.clear_mouse_over();
     }
