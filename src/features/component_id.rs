@@ -50,5 +50,7 @@ component_id!(
     yaml_name_dialog,
     yaml_not_found_dialog,
     help_dialog,
-    yaml_dialog
+    yaml_dialog,
+    error_dialog,
+    notification_dialog
 );

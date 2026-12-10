@@ -43,7 +43,7 @@ impl From<YamlRequest> for Message {
 #[derive(Debug)]
 pub enum YamlResponse {
     APIs(Result<Vec<StyledApiResource>>),
-    Resource(Result<YamlResourceList>),
+    Resource(YamlResourceList),
     Yaml(Result<Vec<String>>),
 }
 

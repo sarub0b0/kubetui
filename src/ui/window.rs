@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -16,7 +17,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::{
     define_callback,
-    error::NotifyError,
+    error::{ActionError, BackgroundError},
     logger,
     message::UserEvent,
     workers::kube::message::Kube,
@@ -25,13 +26,38 @@ use crate::{
 use super::{
     dialog::Dialog,
     event::{Callback, EventResult},
-    util::{key_event_to_code, MousePosition, RectContainsPoint},
-    widget::{ErrorTheme, StyledClear, Widget, WidgetTrait},
+    util::{chars::convert_tabs_to_spaces, key_event_to_code, MousePosition, RectContainsPoint},
+    widget::{
+        ansi_color::style_to_ansi,
+        ErrorTheme,
+        Item,
+        LiteralItem,
+        StyledClear,
+        Title,
+        Widget,
+        WidgetTrait,
+    },
     Tab,
 };
 
-/// How long a status error stays visible before it is dismissed.
+/// How long a status notification stays visible before it is dismissed.
 const STATUS_ERROR_DISPLAY_DURATION: Duration = Duration::from_secs(10);
+
+/// Maximum number of background notifications kept in history.
+const MAX_NOTIFICATION_HISTORY: usize = 100;
+
+struct StatusNotification {
+    error: BackgroundError,
+    count: usize,
+    shown_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct NotificationEntry {
+    pub error: BackgroundError,
+    pub count: usize,
+    pub last_seen: Instant,
+}
 
 define_callback!(pub HeaderCallback, Fn(&HeaderTheme) -> Paragraph<'static>);
 
@@ -120,7 +146,8 @@ pub struct Window<'a> {
     header_theme: HeaderTheme,
     layout_index: WindowLayoutIndex,
     last_known_area: Rect,
-    status_error: Option<(NotifyError, Instant)>,
+    status_error: Option<StatusNotification>,
+    notification_history: VecDeque<NotificationEntry>,
     error_theme: ErrorTheme,
 }
 
@@ -376,6 +403,10 @@ impl Window<'_> {
     pub fn opening_dialog(&self) -> bool {
         self.opening_dialog_id.is_some()
     }
+
+    pub fn opening_dialog_id(&self) -> Option<&str> {
+        self.opening_dialog_id.as_deref()
+    }
 }
 
 // Tab
@@ -495,16 +526,141 @@ impl<'a> Window<'a> {
         }
     }
 
-    /// Shows an application-level error in the status line at the bottom of
-    /// the window. The error is dismissed automatically after
-    /// [`STATUS_ERROR_DISPLAY_DURATION`]; a newer error replaces the current one.
-    pub fn set_status_error(&mut self, error: NotifyError) {
-        self.status_error = Some((error, Instant::now()));
+    /// Shows a user-action failure in a modal dialog until the user dismisses it.
+    pub fn show_action_error(&mut self, dialog_id: &str, error: &ActionError) {
+        let lines = format_action_error_lines(error, self.error_theme.style);
+
+        self.widget_clear(dialog_id);
+
+        let widget = self.find_widget_mut(dialog_id);
+        *widget.widget_base_mut().append_title_mut() = Some(format!(" : {}", error.source).into());
+        widget.update_widget_item(Item::Array(
+            lines.into_iter().map(LiteralItem::from).collect(),
+        ));
+        widget.select_first();
+
+        self.open_dialog(dialog_id);
+    }
+
+    /// Shows a background notification on the bottom status line for
+    /// [`STATUS_ERROR_DISPLAY_DURATION`] and records it in notification
+    /// history. Consecutive identical notifications increment the repeat count
+    /// instead of creating duplicate entries.
+    pub fn push_background_error(&mut self, error: BackgroundError) {
+        self.push_background_error_at(error, Instant::now());
+    }
+
+    pub(crate) fn push_background_error_at(&mut self, error: BackgroundError, now: Instant) {
+        let count = if let Some(last) = self
+            .notification_history
+            .back_mut()
+            .filter(|last| last.error == error)
+        {
+            last.count += 1;
+            last.last_seen = now;
+            last.count
+        } else {
+            if self.notification_history.len() >= MAX_NOTIFICATION_HISTORY {
+                self.notification_history.pop_front();
+            }
+            self.notification_history.push_back(NotificationEntry {
+                error: error.clone(),
+                count: 1,
+                last_seen: now,
+            });
+            1
+        };
+
+        self.status_error = Some(StatusNotification {
+            error,
+            count,
+            shown_at: now,
+        });
+    }
+
+    /// Opens the notifications history dialog, showing all recorded
+    /// background notifications newest first.
+    pub fn open_notification_dialog(&mut self, dialog_id: &str) {
+        self.open_notification_dialog_at(dialog_id, Instant::now());
+    }
+
+    pub(crate) fn open_notification_dialog_at(&mut self, dialog_id: &str, now: Instant) {
+        let lines = self.format_notification_history(now);
+        let append_title = self.notification_append_title();
+
+        self.widget_clear(dialog_id);
+
+        let widget = self.find_widget_mut(dialog_id);
+        *widget.widget_base_mut().append_title_mut() = append_title;
+        widget.update_widget_item(Item::Array(
+            lines.into_iter().map(LiteralItem::from).collect(),
+        ));
+        widget.select_first();
+
+        self.open_dialog(dialog_id);
+    }
+
+    /// Refreshes the notifications history dialog in place while it is already
+    /// open, preserving the user's current scroll position and search state.
+    pub fn refresh_notification_dialog(&mut self, dialog_id: &str) {
+        let lines = self.format_notification_history(Instant::now());
+        let append_title = self.notification_append_title();
+
+        let widget = self.find_widget_mut(dialog_id);
+        *widget.widget_base_mut().append_title_mut() = append_title;
+        widget.update_widget_item(Item::Array(
+            lines.into_iter().map(LiteralItem::from).collect(),
+        ));
+    }
+
+    fn notification_append_title(&self) -> Option<Title> {
+        if self.notification_history.is_empty() {
+            None
+        } else {
+            Some(format!(" ({})", self.notification_history.len()).into())
+        }
+    }
+
+    fn format_notification_history(&self, now: Instant) -> Vec<String> {
+        if self.notification_history.is_empty() {
+            return vec!["No notifications.".to_string()];
+        }
+
+        let mut lines = Vec::new();
+
+        for (index, entry) in self.notification_history.iter().rev().enumerate() {
+            if index > 0 {
+                lines.push(String::new());
+            }
+
+            let age = format_elapsed(now.saturating_duration_since(entry.last_seen));
+            let header = if entry.count > 1 {
+                format!("[{}] (x{}, {})", entry.error.source, entry.count, age)
+            } else {
+                format!("[{}] ({})", entry.error.source, age)
+            };
+            lines.push(apply_ansi_style(&header, self.error_theme.style));
+
+            if entry.error.message.is_empty() {
+                lines.push(String::new());
+            } else {
+                lines.extend(entry.error.message.lines().map(convert_tabs_to_spaces));
+            }
+        }
+
+        lines
     }
 
     #[cfg(test)]
-    pub fn status_error(&self) -> Option<&NotifyError> {
-        self.status_error.as_ref().map(|(error, _)| error)
+    pub(crate) fn status_error(&self) -> Option<(&BackgroundError, usize)> {
+        self.status_error
+            .as_ref()
+            .map(|status| (&status.error, status.count))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notification_history(&self) -> &VecDeque<NotificationEntry> {
+        &self.notification_history
     }
 
     pub fn activate_widget_by_id(&mut self, id: &str) {
@@ -542,7 +698,7 @@ impl<'a> Window<'a> {
         let expired = self
             .status_error
             .as_ref()
-            .is_some_and(|(_, at)| at.elapsed() >= STATUS_ERROR_DISPLAY_DURATION);
+            .is_some_and(|status| status.shown_at.elapsed() >= STATUS_ERROR_DISPLAY_DURATION);
 
         if expired {
             self.status_error = None;
@@ -580,7 +736,7 @@ impl Window<'_> {
     /// an overlay so the tab layout does not need to change when it appears
     /// or disappears.
     fn render_status_error(&self, f: &mut Frame) {
-        let Some((error, _)) = &self.status_error else {
+        let Some(status) = &self.status_error else {
             return;
         };
 
@@ -598,14 +754,20 @@ impl Window<'_> {
 
         // The message can contain newlines (e.g. exec plugin stderr), but the
         // status line has a single row.
-        let message: String = error
+        let message: String = status
+            .error
             .message
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
 
-        let line =
-            Line::from(format!("[{}] {}", error.source, message)).style(self.error_theme.style);
+        let text = if status.count > 1 {
+            format!("[{}] (x{}) {}", status.error.source, status.count, message)
+        } else {
+            format!("[{}] {}", status.error.source, message)
+        };
+
+        let line = Line::from(text).style(self.error_theme.style);
 
         f.render_widget(StyledClear::new(self.base_style), line_area);
         f.render_widget(Paragraph::new(line), line_area);
@@ -798,17 +960,151 @@ impl Window<'_> {
     }
 }
 
+fn apply_ansi_style(text: &str, style: Style) -> String {
+    if text.is_empty() || style == Style::default() {
+        return text.to_string();
+    }
+
+    let ansi = style_to_ansi(style);
+    if ansi == "\x1b[m" {
+        text.to_string()
+    } else {
+        format!("{ansi}{text}\x1b[0m")
+    }
+}
+
+fn format_action_error_lines(error: &ActionError, summary_style: Style) -> Vec<String> {
+    let mut lines: Vec<String> = error
+        .summary
+        .lines()
+        .map(convert_tabs_to_spaces)
+        .map(|line| apply_ansi_style(&line, summary_style))
+        .collect();
+
+    if !error.details.trim().is_empty() {
+        lines.push(String::new());
+        lines.extend(error.details.lines().map(convert_tabs_to_spaces));
+    }
+
+    lines
+}
+
+fn format_elapsed(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs();
+    if secs < 60 {
+        format!("{secs}s ago")
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86_400)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ratatui::{backend::TestBackend, buffer::Buffer, Terminal};
 
     use super::*;
-    use crate::error::ErrorSource;
+    use crate::{
+        error::ErrorSource,
+        ui::{
+            tab::{LayoutElement, NestedLayoutElement, NestedWidgetLayout, TabLayout},
+            widget::{Text, WidgetBase},
+        },
+    };
+
+    const TEST_ERROR_DIALOG_ID: &str = "test_error_dialog";
+    const TEST_NOTIFICATION_DIALOG_ID: &str = "test_notification_dialog";
 
     fn row_string(buffer: &Buffer, y: u16, width: u16) -> String {
         (0..width)
             .map(|x| buffer[(x, y)].symbol().to_string())
             .collect()
+    }
+
+    fn buffer_text(buffer: &Buffer, width: u16, height: u16) -> String {
+        (0..height)
+            .map(|y| row_string(buffer, y, width))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn test_window_with_dialogs() -> Window<'static> {
+        let tab_widget: Widget<'static> = Text::builder()
+            .id("test_tab_widget")
+            .widget_base(WidgetBase::builder().title("Tab").build())
+            .build()
+            .into();
+
+        let layout = TabLayout::new(
+            |direction| {
+                NestedWidgetLayout::default()
+                    .direction(direction)
+                    .nested_widget_layout([NestedLayoutElement(
+                        Constraint::Percentage(100),
+                        LayoutElement::WidgetIndex(0),
+                    )])
+            },
+            Direction::Vertical,
+        );
+
+        let tab = Tab::new("test_tab", "Test", [tab_widget], layout);
+
+        let close_action = |w: &mut Window| {
+            w.close_dialog();
+            EventResult::Nop
+        };
+
+        let error_dialog_widget: Widget<'static> = Text::builder()
+            .id(TEST_ERROR_DIALOG_ID)
+            .widget_base(WidgetBase::builder().title("Error").build())
+            .wrap()
+            .action(UserEvent::from(KeyCode::Enter), close_action)
+            .build()
+            .into();
+
+        let notification_dialog_widget: Widget<'static> = Text::builder()
+            .id(TEST_NOTIFICATION_DIALOG_ID)
+            .widget_base(WidgetBase::builder().title("Notifications").build())
+            .wrap()
+            .action(UserEvent::from(KeyCode::Enter), close_action)
+            .build()
+            .into();
+
+        let dialogs = vec![
+            Dialog::builder().widget(error_dialog_widget).build(),
+            Dialog::builder().widget(notification_dialog_widget).build(),
+        ];
+
+        Window::builder()
+            .tabs([tab])
+            .dialogs(dialogs)
+            .action(KeyCode::Esc, |w: &mut Window| {
+                if w.opening_dialog() {
+                    w.close_dialog();
+                    EventResult::Nop
+                } else {
+                    EventResult::WindowAction(WindowAction::CloseWindow)
+                }
+            })
+            .build()
+    }
+
+    fn dispatch_key(window: &mut Window, key: KeyCode) {
+        let ev = UserEvent::Key(KeyEvent::from(key));
+        match window.on_event(ev) {
+            EventResult::Callback(cb) => {
+                let _ = cb(window);
+            }
+            EventResult::Ignore => {
+                if let Some(cb) = window.match_callback(ev) {
+                    let _ = cb(window);
+                }
+            }
+            _ => {}
+        }
     }
 
     #[test]
@@ -817,7 +1113,10 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
 
         let mut window = Window::default();
-        window.set_status_error(NotifyError::new(ErrorSource::Context, "something failed"));
+        window.push_background_error(BackgroundError::new(
+            ErrorSource::Namespace,
+            "something failed",
+        ));
 
         terminal
             .draw(|f| {
@@ -829,12 +1128,12 @@ mod tests {
 
         let bottom_row = row_string(buffer, 5, 40);
         assert!(
-            bottom_row.contains("[Context] something failed"),
+            bottom_row.contains("[Namespace] something failed"),
             "status error not rendered on bottom row: {bottom_row:?}"
         );
 
         let top_row = row_string(buffer, 0, 40);
-        assert!(!top_row.contains("[Context]"));
+        assert!(!top_row.contains("[Namespace]"));
     }
 
     #[test]
@@ -843,8 +1142,8 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
 
         let mut window = Window::default();
-        window.set_status_error(NotifyError::new(
-            ErrorSource::Context,
+        window.push_background_error(BackgroundError::new(
+            ErrorSource::Namespace,
             "first line\nsecond line\n\nthird line",
         ));
 
@@ -883,40 +1182,214 @@ mod tests {
     }
 
     #[test]
-    fn 新しいエラーで置き換わる() {
+    fn new_error_replaces_status_line_but_history_is_retained() {
         let mut window = Window::default();
 
-        window.set_status_error(NotifyError::new(ErrorSource::Context, "first"));
-        window.set_status_error(NotifyError::new(ErrorSource::Namespace, "second"));
+        window.push_background_error(BackgroundError::new(ErrorSource::Context, "first"));
+        window.push_background_error(BackgroundError::new(ErrorSource::Namespace, "second"));
 
-        let error = window.status_error().unwrap();
+        let (error, count) = window.status_error().unwrap();
         assert_eq!(error.message, "second");
-        assert!(matches!(error.source, ErrorSource::Namespace));
+        assert_eq!(error.source, ErrorSource::Namespace);
+        assert_eq!(count, 1);
+
+        assert_eq!(window.notification_history().len(), 2);
+        assert_eq!(window.notification_history()[0].error.message, "first");
+        assert_eq!(window.notification_history()[1].error.message, "second");
     }
 
     #[test]
-    fn 表示時間を過ぎたエラーはクリアされる() {
-        let mut window = Window {
-            status_error: Some((
-                NotifyError::new(ErrorSource::Context, "expired"),
-                Instant::now() - STATUS_ERROR_DISPLAY_DURATION - Duration::from_secs(1),
-            )),
-            ..Window::default()
-        };
+    fn error_past_display_duration_leaves_status_line_but_stays_in_history() {
+        let mut window = Window::default();
+        let expired_at = Instant::now() - STATUS_ERROR_DISPLAY_DURATION - Duration::from_secs(1);
+
+        window.push_background_error_at(
+            BackgroundError::new(ErrorSource::Namespace, "expired"),
+            expired_at,
+        );
 
         window.expire_status_error();
 
         assert!(window.status_error().is_none());
+        assert_eq!(window.notification_history().len(), 1);
+        assert_eq!(window.notification_history()[0].error.message, "expired");
     }
 
     #[test]
     fn 表示時間以内のエラーは残る() {
         let mut window = Window::default();
 
-        window.set_status_error(NotifyError::new(ErrorSource::Context, "fresh"));
+        window.push_background_error(BackgroundError::new(ErrorSource::Namespace, "fresh"));
 
         window.expire_status_error();
 
         assert!(window.status_error().is_some());
+    }
+
+    #[test]
+    fn consecutive_identical_background_notifications_are_deduplicated_with_count() {
+        let backend = TestBackend::new(60, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        let mut window = test_window_with_dialogs();
+        let t0 = Instant::now();
+
+        window
+            .push_background_error_at(BackgroundError::new(ErrorSource::Namespace, "initial"), t0);
+        for i in 0..3 {
+            window.push_background_error_at(
+                BackgroundError::new(ErrorSource::Log, "stream disconnected"),
+                t0 + Duration::from_secs(i * 3 + 1),
+            );
+        }
+
+        assert_eq!(window.notification_history().len(), 2);
+        assert_eq!(window.notification_history()[0].count, 1);
+        assert_eq!(window.notification_history()[1].count, 3);
+
+        let (status_err, status_count) = window.status_error().unwrap();
+        assert_eq!(status_err.source, ErrorSource::Log);
+        assert_eq!(status_count, 3);
+
+        terminal
+            .draw(|f| {
+                window.render_status_error(f);
+            })
+            .unwrap();
+        let bottom_row = row_string(terminal.backend().buffer(), 19, 60);
+        assert!(
+            bottom_row.contains("[Log] (x3) stream disconnected"),
+            "unexpected status row: {bottom_row:?}"
+        );
+
+        window
+            .open_notification_dialog_at(TEST_NOTIFICATION_DIALOG_ID, t0 + Duration::from_secs(12));
+        terminal.draw(|f| window.render(f)).unwrap();
+        let rendered = buffer_text(terminal.backend().buffer(), 60, 20);
+        assert!(
+            rendered.contains("[Log] (x3, 5s ago)"),
+            "unexpected dialog contents:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn distinct_background_notifications_are_kept_in_full_newest_first() {
+        let backend = TestBackend::new(70, 22);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        let mut window = test_window_with_dialogs();
+        let t0 = Instant::now();
+
+        window.push_background_error_at(
+            BackgroundError::new(ErrorSource::Namespace, "first line\nfirst detail"),
+            t0,
+        );
+        window.push_background_error_at(
+            BackgroundError::new(ErrorSource::Worker, "second line\n  second detail"),
+            t0 + Duration::from_secs(5),
+        );
+
+        window
+            .open_notification_dialog_at(TEST_NOTIFICATION_DIALOG_ID, t0 + Duration::from_secs(10));
+        terminal.draw(|f| window.render(f)).unwrap();
+        let rendered = buffer_text(terminal.backend().buffer(), 70, 22);
+
+        let second_pos = rendered
+            .find("[Worker] (5s ago)")
+            .expect("second header missing");
+        let first_pos = rendered
+            .find("[Namespace] (10s ago)")
+            .expect("first header missing");
+        assert!(second_pos < first_pos, "expected newest first:\n{rendered}");
+        assert!(rendered.contains("  second detail"));
+        assert!(rendered.contains("first detail"));
+    }
+
+    #[test]
+    fn history_drops_oldest_when_exceeding_capacity() {
+        let mut window = Window::default();
+        let t0 = Instant::now();
+
+        for i in 0..=MAX_NOTIFICATION_HISTORY {
+            window.push_background_error_at(
+                BackgroundError::new(ErrorSource::Log, format!("err-{i}")),
+                t0 + Duration::from_secs(i as u64),
+            );
+        }
+
+        assert_eq!(
+            window.notification_history().len(),
+            MAX_NOTIFICATION_HISTORY
+        );
+        assert_eq!(window.notification_history()[0].error.message, "err-1");
+        assert_eq!(
+            window.notification_history()[MAX_NOTIFICATION_HISTORY - 1]
+                .error
+                .message,
+            format!("err-{MAX_NOTIFICATION_HISTORY}")
+        );
+    }
+
+    #[test]
+    fn shows_message_when_notification_history_is_empty() {
+        let backend = TestBackend::new(50, 14);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        let mut window = test_window_with_dialogs();
+        window.open_notification_dialog(TEST_NOTIFICATION_DIALOG_ID);
+        terminal.draw(|f| window.render(f)).unwrap();
+
+        let rendered = buffer_text(terminal.backend().buffer(), 50, 14);
+        assert!(
+            rendered.contains("No notifications."),
+            "unexpected empty dialog:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn action_error_is_formatted_in_dialog_until_dismissed() {
+        let backend = TestBackend::new(80, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        let mut window = test_window_with_dialogs();
+        let err = ActionError::new(
+            ErrorSource::Context,
+            "Failed to switch to context \"gke_xxx\". Still using \"kind-dev\".",
+            "ERROR: (gcloud.config.config-helper) You do not currently have an active account selected.\nPlease run:\n\n  $ gcloud auth login",
+        );
+
+        window.show_action_error(TEST_ERROR_DIALOG_ID, &err);
+        assert_eq!(window.opening_dialog_id(), Some(TEST_ERROR_DIALOG_ID));
+
+        terminal.draw(|f| window.render(f)).unwrap();
+        let rendered = buffer_text(terminal.backend().buffer(), 80, 20);
+
+        assert!(
+            rendered.contains("+ Error : Context"),
+            "missing title:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Failed to switch to context \"gke_xxx\"."),
+            "missing summary:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("  $ gcloud auth login"),
+            "missing indented detail line:\n{rendered}"
+        );
+
+        // Tick / status expiration does not dismiss the action error dialog
+        window.on_tick();
+        window.expire_status_error();
+        assert_eq!(window.opening_dialog_id(), Some(TEST_ERROR_DIALOG_ID));
+
+        // Dismiss via Enter
+        dispatch_key(&mut window, KeyCode::Enter);
+        assert_eq!(window.opening_dialog_id(), None);
+
+        // Re-open and dismiss via Esc
+        window.show_action_error(TEST_ERROR_DIALOG_ID, &err);
+        assert_eq!(window.opening_dialog_id(), Some(TEST_ERROR_DIALOG_ID));
+        dispatch_key(&mut window, KeyCode::Esc);
+        assert_eq!(window.opening_dialog_id(), None);
     }
 }

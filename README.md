@@ -528,6 +528,7 @@ ESCAPED_CHAR = "\\" | "\"" | "\'"
 | <kbd>N</kbd>                         | Open the dialog for selecting multiple namespaces                   |
 | <kbd>c</kbd>                         | Open the dialog for selecting the context                           |
 | <kbd>y</kbd>                         | Open the dialog for yaml                                            |
+| <kbd>e</kbd>                         | Open the dialog for notifications                                   |
 | <kbd>Tab</kbd>, <kbd>Shift+Tab</kbd> | Change the focus of the view within the active tab                  |
 | <kbd>number</kbd>                    | Switch to the tab (number: 1~7)                                     |
 | <kbd>ESC</kbd>                       | Close the window or terminate the app (when the dialog is not open) |
