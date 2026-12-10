@@ -12,12 +12,20 @@ use crate::{
     features::node::{message::NodeMessage, NodeColumn, NodeColumnSpec, NodeColumns},
     kube::{
         apis::v1_table::Table,
-        table::{KubeTable, KubeTableRow},
+        table::{
+            matched_highlight_style,
+            resolve_highlight_column_indexes,
+            row_label_value,
+            HighlightRule,
+            KubeTable,
+            KubeTableRow,
+        },
         KubeClient,
         KubeClientRequest,
     },
     logger,
     message::Message,
+    ui::widget::ansi_color::style_to_ansi,
     workers::kube::InfiniteWorker,
 };
 
@@ -27,6 +35,7 @@ pub type SharedNodeFilter = Arc<RwLock<Option<String>>>;
 #[derive(Debug, Clone, Default)]
 pub struct NodeConfig {
     pub default_columns: Option<NodeColumns>,
+    pub highlight_rules: Vec<HighlightRule>,
 }
 
 #[derive(Clone)]
@@ -35,6 +44,7 @@ pub struct NodePoller {
     shared_node_columns: SharedNodeColumns,
     shared_node_filter: SharedNodeFilter,
     kube_client: KubeClient,
+    highlight_rules: Vec<HighlightRule>,
 }
 
 impl NodePoller {
@@ -43,12 +53,14 @@ impl NodePoller {
         shared_node_columns: SharedNodeColumns,
         shared_node_filter: SharedNodeFilter,
         kube_client: KubeClient,
+        highlight_rules: Vec<HighlightRule>,
     ) -> Self {
         Self {
             tx,
             shared_node_columns,
             shared_node_filter,
             kube_client,
+            highlight_rules,
         }
     }
 }
@@ -64,6 +76,7 @@ impl InfiniteWorker for NodePoller {
                 &self.kube_client,
                 &self.shared_node_columns,
                 &self.shared_node_filter,
+                &self.highlight_rules,
             )
             .await;
             if let Err(e) = tx.send(NodeMessage::Poll(node_info).into()) {
@@ -78,6 +91,7 @@ async fn get_node_table<C: KubeClientRequest>(
     client: &C,
     shared_node_columns: &SharedNodeColumns,
     shared_node_filter: &SharedNodeFilter,
+    highlight_rules: &[HighlightRule],
 ) -> Result<KubeTable> {
     let node_columns = shared_node_columns.read().await;
 
@@ -111,6 +125,11 @@ async fn get_node_table<C: KubeClientRequest>(
 
     let builtin_indexes = table.find_indexes(&builtin_targets)?;
 
+    // Resolve highlight targets against the raw table response so that
+    // rules match even when the targeted column is not displayed. A target
+    // absent from the response simply never matches.
+    let highlight_indexes = resolve_highlight_column_indexes(&table, highlight_rules);
+
     let name_pos = specs
         .iter()
         .position(|s| matches!(s, NodeColumnSpec::Builtin(NodeColumn::Name)))
@@ -130,19 +149,23 @@ async fn get_node_table<C: KubeClientRequest>(
                             row.cells[*i].to_string()
                         }
                         NodeColumnSpec::Label { key, .. } => {
-                            row.object
-                                .as_ref()
-                                .and_then(|o| o.0.get("metadata"))
-                                .and_then(|m| m.get("labels"))
-                                .and_then(|l| l.get(key))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string()
+                            row_label_value(row, key).unwrap_or("").to_string()
                         }
                     }
                 })
                 .collect();
             let name = cells[name_pos].clone();
+
+            let color = matched_highlight_style(highlight_rules, &highlight_indexes, row)
+                .map(style_to_ansi);
+
+            let mut cells = cells;
+            if let Some(color) = color {
+                cells
+                    .iter_mut()
+                    .for_each(|c| *c = format!("{}{}\x1b[0m", color, c));
+            }
+
             KubeTableRow {
                 namespace: String::new(),
                 name,
@@ -225,7 +248,7 @@ mod tests {
 
         let shared = Arc::new(RwLock::new(NodeColumns::default()));
         let shared_filter = Arc::new(RwLock::new(None));
-        let table = get_node_table(&client, &shared, &shared_filter)
+        let table = get_node_table(&client, &shared, &shared_filter, &[])
             .await
             .unwrap();
 
@@ -284,7 +307,7 @@ mod tests {
         ]);
         let shared = Arc::new(RwLock::new(specs));
         let shared_filter = Arc::new(RwLock::new(None));
-        let table = get_node_table(&client, &shared, &shared_filter)
+        let table = get_node_table(&client, &shared, &shared_filter, &[])
             .await
             .unwrap();
 
@@ -308,7 +331,7 @@ mod tests {
 
         let shared = Arc::new(RwLock::new(NodeColumns::default()));
         let shared_filter = Arc::new(RwLock::new(Some("env=prod".to_string())));
-        let table = get_node_table(&client, &shared, &shared_filter)
+        let table = get_node_table(&client, &shared, &shared_filter, &[])
             .await
             .unwrap();
         assert_eq!(table.rows.len(), 2);
@@ -330,7 +353,7 @@ mod tests {
 
         let shared = Arc::new(RwLock::new(NodeColumns::default()));
         let shared_filter = Arc::new(RwLock::new(Some("env=prod,tier=frontend".to_string())));
-        let table = get_node_table(&client, &shared, &shared_filter)
+        let table = get_node_table(&client, &shared, &shared_filter, &[])
             .await
             .unwrap();
         assert_eq!(table.rows.len(), 2);
@@ -351,7 +374,7 @@ mod tests {
 
         let shared = Arc::new(RwLock::new(NodeColumns::default()));
         let shared_filter = Arc::new(RwLock::new(Some("env in (prod,dev)".to_string())));
-        let table = get_node_table(&client, &shared, &shared_filter)
+        let table = get_node_table(&client, &shared, &shared_filter, &[])
             .await
             .unwrap();
         assert_eq!(table.rows.len(), 2);
@@ -370,9 +393,90 @@ mod tests {
 
         let shared = Arc::new(RwLock::new(NodeColumns::default()));
         let shared_filter = Arc::new(RwLock::new(Some(String::new())));
-        let table = get_node_table(&client, &shared, &shared_filter)
+        let table = get_node_table(&client, &shared, &shared_filter, &[])
             .await
             .unwrap();
         assert_eq!(table.rows.len(), 2);
+    }
+
+    mod highlight {
+        use super::*;
+        use crate::kube::table::{HighlightRule, HighlightTarget};
+        use ratatui::style::{Color, Style};
+
+        fn status_rule() -> HighlightRule {
+            HighlightRule {
+                target: HighlightTarget::Column("Status".to_string()),
+                regex: regex::Regex::new("NotReady").unwrap(),
+                style: Style::default().fg(Color::Red),
+            }
+        }
+
+        #[tokio::test]
+        async fn statusが表示列になくてもハイライトされる() {
+            // Regression test for the display-dependence bug: the rule must
+            // match even when the column set does not display Status.
+            let mut client = crate::kube::mock::MockTestKubeClient::new();
+            mock_expect!(
+                client,
+                request_table,
+                Table,
+                eq("/api/v1/nodes"),
+                Ok(node_table_fixture())
+            );
+
+            let columns = NodeColumns::new([
+                NodeColumnSpec::Builtin(NodeColumn::Name),
+                NodeColumnSpec::Builtin(NodeColumn::Age),
+            ]);
+            let shared = Arc::new(RwLock::new(columns));
+            let shared_filter = Arc::new(RwLock::new(None));
+
+            let table = get_node_table(&client, &shared, &shared_filter, &[status_rule()])
+                .await
+                .unwrap();
+
+            // node-a is Ready: no highlight
+            assert!(
+                !table.rows[0].row[0].contains('\x1b'),
+                "{:?}",
+                table.rows[0].row
+            );
+            // node-b is NotReady: every cell is ANSI-wrapped
+            for cell in &table.rows[1].row {
+                assert!(cell.starts_with("\x1b["), "cell {:?}", cell);
+                assert!(cell.ends_with("\x1b[0m"), "cell {:?}", cell);
+                assert!(
+                    cell.contains("node-b") || !cell.contains("node-"),
+                    "cell {:?}",
+                    cell
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn ルールがなければハイライトされない() {
+            let mut client = crate::kube::mock::MockTestKubeClient::new();
+            mock_expect!(
+                client,
+                request_table,
+                Table,
+                eq("/api/v1/nodes"),
+                Ok(node_table_fixture())
+            );
+
+            let shared = Arc::new(RwLock::new(NodeColumns::default()));
+            let shared_filter = Arc::new(RwLock::new(None));
+
+            let table = get_node_table(&client, &shared, &shared_filter, &[])
+                .await
+                .unwrap();
+
+            for row in &table.rows {
+                for cell in &row.row {
+                    assert!(!cell.contains("\x1b"), "cell {:?}", cell);
+                }
+            }
+        }
     }
 }

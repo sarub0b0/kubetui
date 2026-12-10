@@ -6,7 +6,7 @@ use crossbeam::channel::{bounded, Receiver, Sender};
 use crate::{
     cmd::Command,
     config::{
-        theme::{LabelColumnConfig, PodHighlightConfig},
+        theme::{HighlightConfig, LabelColumnConfig},
         Config,
     },
     features::{
@@ -27,8 +27,9 @@ use crate::{
             DEFAULT_NETWORK_COLUMNS,
         },
         node::{NodeColumn, NodeColumnSpec, NodeColumns, NodeLabelColumn},
-        pod::{kube::PodHighlightRule, PodColumn, PodColumnSpec, PodColumns, PodLabelColumn},
+        pod::{PodColumn, PodColumnSpec, PodColumns, PodLabelColumn},
     },
+    kube::table::{HighlightRule, HighlightTarget},
     logger,
     message::Message,
     workers::{kube::YamlConfig, ApisConfig, KubeWorker, Render, Tick, UserInput},
@@ -50,9 +51,6 @@ impl App {
 
         let user_input = UserInput::new(tx_input.clone(), tx_shutdown.clone());
 
-        kube_worker_config.pod_config.pod_highlight_rules =
-            build_pod_highlight_rules(&config.theme.pod.highlights);
-
         let pod_label_registry = build_pod_label_registry(&config.theme.pod.label_columns)?;
         let node_label_registry = build_node_label_registry(&config.theme.node.label_columns)?;
         let config_label_registry =
@@ -61,6 +59,12 @@ impl App {
         let network_label_registry =
             build_network_label_registry(&config.theme.network.label_columns)?;
         let default_network_columns = build_default_network_columns(&network_label_registry);
+
+        kube_worker_config.pod_config.highlight_rules =
+            build_pod_highlight_rules(&config.theme.pod.highlights, &pod_label_registry)?;
+
+        kube_worker_config.node_config.highlight_rules =
+            build_node_highlight_rules(&config.theme.node.highlights, &node_label_registry)?;
 
         kube_worker_config.pod_config.default_columns = build_pod_columns(
             cmd.pod_columns,
@@ -164,16 +168,129 @@ impl App {
     }
 }
 
-fn build_pod_highlight_rules(highlights: &[PodHighlightConfig]) -> Vec<PodHighlightRule> {
+/// Compile one highlight config entry into a runtime rule.
+///
+/// `resolve_column` maps a generalized-form column name to its target; it is
+/// only invoked for entries using the `column` + `match` form.
+fn build_highlight_rule(
+    hi: &HighlightConfig,
+    resolve_column: &dyn Fn(&str) -> Result<HighlightTarget>,
+) -> Result<HighlightRule> {
+    let uses_legacy = hi.status.is_some();
+    let uses_generalized = hi.column.is_some() || hi.match_.is_some();
+
+    let (target, pattern) = match (uses_legacy, uses_generalized) {
+        (true, false) => {
+            (
+                HighlightTarget::Column("Status".to_string()),
+                hi.status.as_ref().expect("legacy form has status"),
+            )
+        }
+        (false, true) => {
+            let column = hi.column.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("highlight rule with 'match' is missing 'column'")
+            })?;
+            let pattern = hi.match_.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("highlight rule with 'column' is missing 'match'")
+            })?;
+
+            (resolve_column(column)?, pattern)
+        }
+        _ => {
+            anyhow::bail!(
+                "invalid highlight rule: use either 'status' or 'column' + 'match', not a mix"
+            )
+        }
+    };
+
+    let regex = regex::Regex::new(pattern)
+        .map_err(|e| anyhow::anyhow!("invalid highlight regex '{}': {}", pattern, e))?;
+
+    Ok(HighlightRule {
+        target,
+        regex,
+        style: hi.style.into(),
+    })
+}
+
+fn build_highlight_rules(
+    kind: &str,
+    highlights: &[HighlightConfig],
+    resolve_column: impl Fn(&str) -> Result<HighlightTarget>,
+) -> Result<Vec<HighlightRule>> {
     highlights
         .iter()
-        .map(|hi| {
-            PodHighlightRule {
-                status_regex: hi.status.clone(),
-                style: hi.style.into(),
-            }
+        .enumerate()
+        .map(|(i, hi)| {
+            build_highlight_rule(hi, &resolve_column)
+                .map_err(|e| anyhow::anyhow!("{} highlight rule #{}: {}", kind, i + 1, e))
         })
         .collect()
+}
+
+/// Resolve a pod highlight column name to its target: a builtin column or a
+/// label column from the registry (compared by normalized name, like column
+/// presets).
+fn resolve_pod_highlight_target(
+    name: &str,
+    registry: &[PodLabelColumn],
+) -> Result<HighlightTarget> {
+    if let Ok(builtin) = PodColumn::from_str(name) {
+        return Ok(HighlightTarget::Column(builtin.as_str().to_string()));
+    }
+
+    let norm = PodColumn::normalize_column(name);
+    if let Some(lc) = registry
+        .iter()
+        .find(|lc| PodColumn::normalize_column(&lc.name) == norm)
+    {
+        return Ok(HighlightTarget::Label(lc.key.clone()));
+    }
+
+    anyhow::bail!(
+        "'{}' is neither a builtin column nor a defined label column",
+        name
+    )
+}
+
+fn resolve_node_highlight_target(
+    name: &str,
+    registry: &[NodeLabelColumn],
+) -> Result<HighlightTarget> {
+    if let Ok(builtin) = NodeColumn::from_str(name) {
+        return Ok(HighlightTarget::Column(builtin.as_str().to_string()));
+    }
+
+    let norm = NodeColumn::normalize_column(name);
+    if let Some(lc) = registry
+        .iter()
+        .find(|lc| NodeColumn::normalize_column(&lc.name) == norm)
+    {
+        return Ok(HighlightTarget::Label(lc.key.clone()));
+    }
+
+    anyhow::bail!(
+        "'{}' is neither a builtin column nor a defined label column",
+        name
+    )
+}
+
+fn build_pod_highlight_rules(
+    highlights: &[HighlightConfig],
+    label_registry: &[PodLabelColumn],
+) -> Result<Vec<HighlightRule>> {
+    build_highlight_rules("pod", highlights, |name| {
+        resolve_pod_highlight_target(name, label_registry)
+    })
+}
+
+fn build_node_highlight_rules(
+    highlights: &[HighlightConfig],
+    label_registry: &[NodeLabelColumn],
+) -> Result<Vec<HighlightRule>> {
+    build_highlight_rules("node", highlights, |name| {
+        resolve_node_highlight_target(name, label_registry)
+    })
 }
 
 /// ### Pod カラムの設定決定フロー（優先順位つき）
@@ -862,5 +979,175 @@ mod pod_columns_tests {
             .filter(|s| **s == PodColumnSpec::Builtin(PodColumn::Status))
             .count();
         assert_eq!(status_count, 1);
+    }
+}
+
+#[cfg(test)]
+mod highlight_rules_tests {
+    use super::*;
+    use crate::config::theme::ThemeStyleConfig;
+    use crate::kube::table::HighlightTarget;
+
+    fn legacy(status: &str) -> HighlightConfig {
+        HighlightConfig {
+            status: Some(status.to_string()),
+            column: None,
+            match_: None,
+            style: ThemeStyleConfig::default(),
+        }
+    }
+
+    fn generalized(column: &str, pattern: &str) -> HighlightConfig {
+        HighlightConfig {
+            status: None,
+            column: Some(column.to_string()),
+            match_: Some(pattern.to_string()),
+            style: ThemeStyleConfig::default(),
+        }
+    }
+
+    fn pod_registry() -> Vec<PodLabelColumn> {
+        vec![PodLabelColumn {
+            name: "version".to_string(),
+            key: "app.kubernetes.io/version".to_string(),
+            header: "VERSION".to_string(),
+        }]
+    }
+
+    #[test]
+    fn legacy形式はstatus列を対象にする() {
+        let rules = build_pod_highlight_rules(&[legacy("Err")], &pod_registry()).unwrap();
+
+        assert_eq!(
+            rules[0].target,
+            HighlightTarget::Column("Status".to_string())
+        );
+        assert_eq!(rules[0].regex.as_str(), "Err");
+    }
+
+    #[test]
+    fn 一般形式でbuiltin列を名前解決する() {
+        let rules =
+            build_pod_highlight_rules(&[generalized("restarts", "^[0-9]+$")], &pod_registry())
+                .unwrap();
+
+        assert_eq!(
+            rules[0].target,
+            HighlightTarget::Column("Restarts".to_string())
+        );
+    }
+
+    #[test]
+    fn 一般形式でラベル列をレジストリから名前解決する() {
+        let rules =
+            build_pod_highlight_rules(&[generalized("version", "^v0")], &pod_registry()).unwrap();
+
+        assert_eq!(
+            rules[0].target,
+            HighlightTarget::Label("app.kubernetes.io/version".to_string())
+        );
+    }
+
+    #[test]
+    fn 列名は正規化されて解決される() {
+        // "Nominated Node" のように空白を含む指定でも解決できる
+        let rules =
+            build_pod_highlight_rules(&[generalized("Nominated Node", ".+")], &pod_registry())
+                .unwrap();
+
+        assert_eq!(
+            rules[0].target,
+            HighlightTarget::Column("Nominated Node".to_string())
+        );
+    }
+
+    #[test]
+    fn statusとcolumn併用はエラー() {
+        let mut hi = legacy("Err");
+        hi.column = Some("status".to_string());
+        hi.match_ = Some("Err".to_string());
+
+        let err = build_pod_highlight_rules(&[hi], &pod_registry()).unwrap_err();
+
+        assert!(err.to_string().contains("pod highlight rule #1"), "{}", err);
+    }
+
+    #[test]
+    fn columnにmatchが無ければエラー() {
+        let hi = HighlightConfig {
+            status: None,
+            column: Some("status".to_string()),
+            match_: None,
+            style: ThemeStyleConfig::default(),
+        };
+
+        let err = build_pod_highlight_rules(&[hi], &pod_registry()).unwrap_err();
+
+        assert!(err.to_string().contains("missing 'match'"), "{}", err);
+    }
+
+    #[test]
+    fn matchにcolumnが無ければエラー() {
+        let hi = HighlightConfig {
+            status: None,
+            column: None,
+            match_: Some("Err".to_string()),
+            style: ThemeStyleConfig::default(),
+        };
+
+        let err = build_pod_highlight_rules(&[hi], &pod_registry()).unwrap_err();
+
+        assert!(err.to_string().contains("missing 'column'"), "{}", err);
+    }
+
+    #[test]
+    fn 未知の列名はエラー() {
+        let err = build_pod_highlight_rules(&[generalized("nosuchcolumn", "x")], &pod_registry())
+            .unwrap_err();
+
+        assert!(
+            err.to_string().contains("neither a builtin column"),
+            "{}",
+            err
+        );
+    }
+
+    #[test]
+    fn 不正な正規表現はエラー() {
+        let err =
+            build_pod_highlight_rules(&[generalized("status", "([")], &pod_registry()).unwrap_err();
+
+        assert!(
+            err.to_string().contains("invalid highlight regex"),
+            "{}",
+            err
+        );
+    }
+
+    #[test]
+    fn node用のルールも構築できる() {
+        let registry = vec![NodeLabelColumn {
+            name: "mig".to_string(),
+            key: "nvidia.com/mig.config.state".to_string(),
+            header: "MIG".to_string(),
+        }];
+
+        let rules = build_node_highlight_rules(
+            &[
+                generalized("status", "NotReady"),
+                generalized("mig", "true"),
+            ],
+            &registry,
+        )
+        .unwrap();
+
+        assert_eq!(
+            rules[0].target,
+            HighlightTarget::Column("Status".to_string())
+        );
+        assert_eq!(
+            rules[1].target,
+            HighlightTarget::Label("nvidia.com/mig.config.state".to_string())
+        );
     }
 }
