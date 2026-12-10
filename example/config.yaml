@@ -19,6 +19,16 @@
 #   # Can be overridden per-query with the `limit:<n>` log query keyword.
 #   max_lines: 5000
 
+# Polling settings
+# polling:
+#   # Interval in seconds at which resource lists (pods, nodes, configs,
+#   # events, network resources, selected API resources) are refreshed.
+#   # Increase this to reduce load on the API server, e.g. on large
+#   # clusters or when running multiple instances. Must be between 1 and
+#   # 3600. API resource discovery shares the poller tick, so it also
+#   # slows down proportionally.
+#   interval_secs: 1
+
 theme:
   base:
     bg_color: "#000000"

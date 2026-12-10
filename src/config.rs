@@ -24,6 +24,26 @@ pub struct LoggingConfig {
     pub max_lines: Option<usize>,
 }
 
+const DEFAULT_POLL_INTERVAL_SECS: u64 = 1;
+
+fn default_poll_interval_secs() -> u64 {
+    DEFAULT_POLL_INTERVAL_SECS
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PollingConfig {
+    #[serde(default = "default_poll_interval_secs")]
+    pub interval_secs: u64,
+}
+
+impl Default for PollingConfig {
+    fn default() -> Self {
+        Self {
+            interval_secs: DEFAULT_POLL_INTERVAL_SECS,
+        }
+    }
+}
+
 #[derive(Default, Debug, Deserialize, Serialize)]
 pub struct Config {
     #[serde(default)]
@@ -32,6 +52,9 @@ pub struct Config {
     pub logging: LoggingConfig,
     #[serde(default)]
     pub fallback_namespaces: Option<Vec<String>>,
+
+    #[serde(default)]
+    pub polling: PollingConfig,
 }
 
 impl Config {
@@ -85,6 +108,35 @@ mod tests {
         "};
         let config: Config = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(config.fallback_namespaces, None);
+    }
+
+    #[test]
+    fn polling_が未設定の場合はデフォルト1秒() {
+        let yaml = indoc! {"
+            logging:
+              max_lines: 1000
+        "};
+        let config: Config = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(config.polling.interval_secs, 1);
+    }
+
+    #[test]
+    fn polling_interval_secsを設定できる() {
+        let yaml = indoc! {"
+            polling:
+              interval_secs: 5
+        "};
+        let config: Config = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(config.polling.interval_secs, 5);
+    }
+
+    #[test]
+    fn pollingセクションが空でもデフォルトにフォールバックする() {
+        let yaml = indoc! {"
+            polling:
+        "};
+        let config: Config = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(config.polling.interval_secs, 1);
     }
 
     #[test]

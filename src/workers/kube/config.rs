@@ -14,7 +14,7 @@ use crate::features::{
 
 use super::{ApisConfig, TargetNamespaces, YamlConfig};
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct KubeWorkerConfig {
     pub kubeconfig: Option<PathBuf>,
     pub target_namespaces: Option<TargetNamespaces>,
@@ -29,6 +29,30 @@ pub struct KubeWorkerConfig {
     pub yaml_config: YamlConfig,
     pub default_config_columns: ConfigColumns,
     pub default_network_columns: NetworkColumns,
+    /// リソース一覧をポーリングする間隔。0 にすると tokio の interval が
+    /// パニックするため、コンフィグ読み込み時に 1 以上であることを検証する。
+    pub poll_interval: std::time::Duration,
+}
+
+impl Default for KubeWorkerConfig {
+    fn default() -> Self {
+        Self {
+            kubeconfig: None,
+            target_namespaces: None,
+            context: None,
+            all_namespaces: false,
+            fallback_namespaces: None,
+            pod_config: PodConfig::default(),
+            node_config: NodeConfig::default(),
+            event_config: EventConfig::default(),
+            api_config: ApiConfig::default(),
+            apis_config: ApisConfig::default(),
+            yaml_config: YamlConfig::default(),
+            default_config_columns: ConfigColumns::default(),
+            default_network_columns: NetworkColumns::default(),
+            poll_interval: std::time::Duration::from_secs(1),
+        }
+    }
 }
 
 pub struct Context(String);
