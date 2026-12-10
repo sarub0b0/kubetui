@@ -1,4 +1,7 @@
-use std::rc::Rc;
+use std::{
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use ratatui::{
     crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind},
@@ -11,15 +14,24 @@ use ratatui::{
 
 use unicode_width::UnicodeWidthStr;
 
-use crate::{define_callback, logger, message::UserEvent, workers::kube::message::Kube};
+use crate::{
+    define_callback,
+    error::NotifyError,
+    logger,
+    message::UserEvent,
+    workers::kube::message::Kube,
+};
 
 use super::{
     dialog::Dialog,
     event::{Callback, EventResult},
     util::{key_event_to_code, MousePosition, RectContainsPoint},
-    widget::{Widget, WidgetTrait},
+    widget::{ErrorTheme, StyledClear, Widget, WidgetTrait},
     Tab,
 };
+
+/// How long a status error stays visible before it is dismissed.
+const STATUS_ERROR_DISPLAY_DURATION: Duration = Duration::from_secs(10);
 
 define_callback!(pub HeaderCallback, Fn(&HeaderTheme) -> Paragraph<'static>);
 
@@ -108,6 +120,8 @@ pub struct Window<'a> {
     header_theme: HeaderTheme,
     layout_index: WindowLayoutIndex,
     last_known_area: Rect,
+    status_error: Option<(NotifyError, Instant)>,
+    error_theme: ErrorTheme,
 }
 
 #[derive(Default)]
@@ -171,6 +185,7 @@ pub struct WindowBuilder<'a> {
     base_style: Style,
     tab_theme: TabTheme,
     header_theme: HeaderTheme,
+    error_theme: ErrorTheme,
 }
 
 impl<'a> WindowBuilder<'a> {
@@ -210,6 +225,11 @@ impl<'a> WindowBuilder<'a> {
 
     pub fn header_theme(mut self, theme: HeaderTheme) -> Self {
         self.header_theme = theme;
+        self
+    }
+
+    pub fn error_theme(mut self, theme: ErrorTheme) -> Self {
+        self.error_theme = theme;
         self
     }
 
@@ -257,6 +277,7 @@ impl<'a> WindowBuilder<'a> {
             header: self.header,
             layout_index,
             header_theme: self.header_theme,
+            error_theme: self.error_theme,
             ..Default::default()
         }
     }
@@ -474,6 +495,18 @@ impl<'a> Window<'a> {
         }
     }
 
+    /// Shows an application-level error in the status line at the bottom of
+    /// the window. The error is dismissed automatically after
+    /// [`STATUS_ERROR_DISPLAY_DURATION`]; a newer error replaces the current one.
+    pub fn set_status_error(&mut self, error: NotifyError) {
+        self.status_error = Some((error, Instant::now()));
+    }
+
+    #[cfg(test)]
+    pub fn status_error(&self) -> Option<&NotifyError> {
+        self.status_error.as_ref().map(|(error, _)| error)
+    }
+
     pub fn activate_widget_by_id(&mut self, id: &str) {
         self.active_tab_mut().activate_widget_by_id(id)
     }
@@ -501,6 +534,19 @@ impl<'a> Window<'a> {
         if let Widget::Text(text_widget) = active_widget {
             text_widget.on_tick();
         }
+
+        self.expire_status_error();
+    }
+
+    fn expire_status_error(&mut self) {
+        let expired = self
+            .status_error
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() >= STATUS_ERROR_DISPLAY_DURATION);
+
+        if expired {
+            self.status_error = None;
+        }
     }
 }
 
@@ -524,6 +570,45 @@ impl Window<'_> {
         self.render_contents(f);
 
         self.render_dialog(f);
+
+        self.render_status_error(f);
+    }
+
+    /// Overlays the status error on the bottom line of the window.
+    ///
+    /// Rendered last so it stays visible even while a dialog is open, and as
+    /// an overlay so the tab layout does not need to change when it appears
+    /// or disappears.
+    fn render_status_error(&self, f: &mut Frame) {
+        let Some((error, _)) = &self.status_error else {
+            return;
+        };
+
+        let area = f.area();
+
+        if area.height == 0 {
+            return;
+        }
+
+        let line_area = Rect {
+            y: area.bottom().saturating_sub(1),
+            height: 1,
+            ..area
+        };
+
+        // The message can contain newlines (e.g. exec plugin stderr), but the
+        // status line has a single row.
+        let message: String = error
+            .message
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let line =
+            Line::from(format!("[{}] {}", error.source, message)).style(self.error_theme.style);
+
+        f.render_widget(StyledClear::new(self.base_style), line_area);
+        f.render_widget(Paragraph::new(line), line_area);
     }
 
     fn render_base(&mut self, f: &mut Frame) {
@@ -710,5 +795,128 @@ impl Window<'_> {
 
             x = x.saturating_add(w).saturating_add(divider_width);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::{backend::TestBackend, buffer::Buffer, Terminal};
+
+    use super::*;
+    use crate::error::ErrorSource;
+
+    fn row_string(buffer: &Buffer, y: u16, width: u16) -> String {
+        (0..width)
+            .map(|x| buffer[(x, y)].symbol().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn ステータスエラーが最下行に描画される() {
+        let backend = TestBackend::new(40, 6);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        let mut window = Window::default();
+        window.set_status_error(NotifyError::new(ErrorSource::Context, "something failed"));
+
+        terminal
+            .draw(|f| {
+                window.render_status_error(f);
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+
+        let bottom_row = row_string(buffer, 5, 40);
+        assert!(
+            bottom_row.contains("[Context] something failed"),
+            "status error not rendered on bottom row: {bottom_row:?}"
+        );
+
+        let top_row = row_string(buffer, 0, 40);
+        assert!(!top_row.contains("[Context]"));
+    }
+
+    #[test]
+    fn 複数行のメッセージが一行に畳まれる() {
+        let backend = TestBackend::new(60, 6);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        let mut window = Window::default();
+        window.set_status_error(NotifyError::new(
+            ErrorSource::Context,
+            "first line\nsecond line\n\nthird line",
+        ));
+
+        terminal
+            .draw(|f| {
+                window.render_status_error(f);
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+
+        let bottom_row = row_string(buffer, 5, 60);
+        assert!(
+            bottom_row.contains("first line second line third line"),
+            "newlines not collapsed: {bottom_row:?}"
+        );
+    }
+
+    #[test]
+    fn エラーがなければ何も描画しない() {
+        let backend = TestBackend::new(40, 6);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        let window = Window::default();
+
+        terminal
+            .draw(|f| {
+                window.render_status_error(f);
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+
+        let bottom_row = row_string(buffer, 5, 40);
+        assert_eq!(bottom_row.trim_end(), "");
+    }
+
+    #[test]
+    fn 新しいエラーで置き換わる() {
+        let mut window = Window::default();
+
+        window.set_status_error(NotifyError::new(ErrorSource::Context, "first"));
+        window.set_status_error(NotifyError::new(ErrorSource::Namespace, "second"));
+
+        let error = window.status_error().unwrap();
+        assert_eq!(error.message, "second");
+        assert!(matches!(error.source, ErrorSource::Namespace));
+    }
+
+    #[test]
+    fn 表示時間を過ぎたエラーはクリアされる() {
+        let mut window = Window {
+            status_error: Some((
+                NotifyError::new(ErrorSource::Context, "expired"),
+                Instant::now() - STATUS_ERROR_DISPLAY_DURATION - Duration::from_secs(1),
+            )),
+            ..Window::default()
+        };
+
+        window.expire_status_error();
+
+        assert!(window.status_error().is_none());
+    }
+
+    #[test]
+    fn 表示時間以内のエラーは残る() {
+        let mut window = Window::default();
+
+        window.set_status_error(NotifyError::new(ErrorSource::Context, "fresh"));
+
+        window.expire_status_error();
+
+        assert!(window.status_error().is_some());
     }
 }

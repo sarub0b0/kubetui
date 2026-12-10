@@ -92,6 +92,7 @@ pub fn window_action(window: &mut Window, rx: &Receiver<Message>) -> WindowActio
         Message::Kube(k) => return WindowAction::UpdateContents(k),
         Message::Error(err) => {
             logger!(error, "Error: {:?}", err);
+            window.set_status_error(err);
         }
     }
     WindowAction::Continue

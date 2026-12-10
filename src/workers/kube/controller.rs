@@ -135,6 +135,55 @@ async fn fetch_all_namespaces(client: KubeClient) -> Result<Vec<String>> {
     Ok(ns_list.iter().map(|ns| ns.name_any()).collect())
 }
 
+/// Builds the user-facing message for a failed context switch.
+fn context_switch_error_message(context: &str, err: &anyhow::Error) -> String {
+    format!(
+        "Failed to switch to context \"{context}\": {}",
+        trimmed_error_message(err)
+    )
+}
+
+/// User-readable summary of an error chain.
+///
+/// Exec-auth failures from kube-rs embed the whole command invocation
+/// (including the `KUBERNETES_EXEC_INFO` blob) and a debug-formatted
+/// `std::process::Output`, which is unreadable in the UI. For exec plugin
+/// failures, surface the plugin's stderr, since that is where plugins print
+/// the actionable message (e.g. "please run `gcloud auth login`"). When the
+/// plugin wrote nothing to stderr, fall back to its stdout and finally to the
+/// exit status, so the raw command line is never shown. Anything else falls
+/// back to the anyhow error chain.
+///
+/// The `AuthError` is looked up directly rather than through `kube::Error`,
+/// because its wrapper differs by path: building a client returns
+/// `kube::Error::Auth`, while a token refresh during a request returns
+/// `kube::Error::Service` wrapping the `AuthError`.
+fn trimmed_error_message(err: &anyhow::Error) -> String {
+    for cause in err.chain() {
+        if let Some(kube::client::AuthError::AuthExecRun { status, out, .. }) =
+            cause.downcast_ref::<kube::client::AuthError>()
+        {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stderr = stderr.trim();
+
+            if !stderr.is_empty() {
+                return stderr.to_string();
+            }
+
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stdout = stdout.trim();
+
+            if !stdout.is_empty() {
+                return stdout.to_string();
+            }
+
+            return format!("auth exec command failed with {status}");
+        }
+    }
+
+    format!("{err:#}")
+}
+
 #[derive(Clone)]
 pub struct ChangedContext {
     /// 切り替え後のコンテキスト
@@ -245,11 +294,45 @@ impl KubeController {
 
         let mut override_namespaces: Option<Vec<String>> = None;
 
+        // Context we were running on before the latest switch request.
+        // Used to roll back when building the client for the new context fails
+        // (e.g. expired exec-auth credentials). `None` until the first switch,
+        // so startup failures remain fatal.
+        let mut previous_context: Option<String> = None;
+
         loop {
-            store
-                .ensure_context(&kubeconfig, &context)
-                .await
-                .context("Failed to initialize context")?;
+            if let Err(err) = store.ensure_context(&kubeconfig, &context).await {
+                match previous_context.take() {
+                    Some(prev) => {
+                        // Build the user-facing message before wrapping the
+                        // error, or the context prefix ends up duplicated in
+                        // the fallback chain output.
+                        let display_message = context_switch_error_message(&context, &err);
+
+                        let err =
+                            err.context(format!("Failed to initialize context \"{context}\""));
+
+                        logger!(warn, "{err:#}");
+
+                        let _ = tx.send(Message::Error(NotifyError::new(
+                            ErrorSource::Context,
+                            display_message,
+                        )));
+
+                        context = prev;
+                        override_namespaces = None;
+
+                        continue;
+                    }
+                    None => {
+                        return Err(err).context("Failed to initialize context");
+                    }
+                }
+            }
+
+            // The client for the current context is ready, so there is no
+            // in-flight switch left to roll back.
+            previous_context = None;
 
             let KubeState {
                 client,
@@ -258,42 +341,60 @@ impl KubeController {
             } = store.get(&context)?.clone();
 
             if let Some(mut override_namespaces) = override_namespaces.take() {
-                let fetched_namespaces = fetch_all_namespaces(client.clone())
-                    .await
-                    .context("Failed to fetch namespaces")?;
-
-                let found_namespaces: Vec<_> = override_namespaces
-                    .extract_if(.., |ns| fetched_namespaces.contains(ns))
-                    .collect();
-
-                let not_found_namespaces: Vec<_> = override_namespaces;
-
-                if found_namespaces.is_empty() {
-                    // まったく存在しない場合：ストアにフォールバック
-                    crate::logger!(warn, "No namespaces found: {not_found_namespaces:?}. Falling back to stored namespaces: {stored_target_namespaces:?}");
-                    let _ = tx.send(Message::Error(NotifyError::new(
-                        ErrorSource::Namespace,
-                        format!(
-                            "Namespaces {:?} not found, using stored namespaces",
-                            not_found_namespaces
-                        ),
-                    )));
-                    // stored_target_namespaces はそのまま（ストアの値を使用）
-                } else {
-                    // 一部またはすべて存在する場合：存在するもののみを使用
-                    if !not_found_namespaces.is_empty() {
-                        crate::logger!(warn, "Some namespaces not found: {not_found_namespaces:?}. Using available namespaces: {found_namespaces:?}");
+                // The client can be served from the store cache even when its
+                // credentials have since expired, so this fetch may fail (e.g.
+                // switching with Ctrl-Space to a cached but unreachable
+                // context). Falling back to the stored namespaces keeps the app
+                // running; the pollers surface the auth failure per widget.
+                let fetched_namespaces = match fetch_all_namespaces(client.clone()).await {
+                    Ok(namespaces) => Some(namespaces),
+                    Err(err) => {
+                        crate::logger!(warn, "Failed to fetch namespaces: {err:#}. Falling back to stored namespaces: {stored_target_namespaces:?}");
                         let _ = tx.send(Message::Error(NotifyError::new(
                             ErrorSource::Namespace,
                             format!(
-                                "Some namespaces not found: {:?}, using: {:?}",
-                                not_found_namespaces, found_namespaces
+                                "Failed to fetch namespaces: {}, using stored namespaces",
+                                trimmed_error_message(&err)
                             ),
                         )));
-                    } else {
-                        crate::logger!(info, "Using namespaces: {found_namespaces:?}");
+                        None
                     }
-                    stored_target_namespaces = found_namespaces;
+                };
+
+                if let Some(fetched_namespaces) = fetched_namespaces {
+                    let found_namespaces: Vec<_> = override_namespaces
+                        .extract_if(.., |ns| fetched_namespaces.contains(ns))
+                        .collect();
+
+                    let not_found_namespaces: Vec<_> = override_namespaces;
+
+                    if found_namespaces.is_empty() {
+                        // まったく存在しない場合：ストアにフォールバック
+                        crate::logger!(warn, "No namespaces found: {not_found_namespaces:?}. Falling back to stored namespaces: {stored_target_namespaces:?}");
+                        let _ = tx.send(Message::Error(NotifyError::new(
+                            ErrorSource::Namespace,
+                            format!(
+                                "Namespaces {:?} not found, using stored namespaces",
+                                not_found_namespaces
+                            ),
+                        )));
+                        // stored_target_namespaces はそのまま（ストアの値を使用）
+                    } else {
+                        // 一部またはすべて存在する場合：存在するもののみを使用
+                        if !not_found_namespaces.is_empty() {
+                            crate::logger!(warn, "Some namespaces not found: {not_found_namespaces:?}. Using available namespaces: {found_namespaces:?}");
+                            let _ = tx.send(Message::Error(NotifyError::new(
+                                ErrorSource::Namespace,
+                                format!(
+                                    "Some namespaces not found: {:?}, using: {:?}",
+                                    not_found_namespaces, found_namespaces
+                                ),
+                            )));
+                        } else {
+                            crate::logger!(info, "Using namespaces: {found_namespaces:?}");
+                        }
+                        stored_target_namespaces = found_namespaces;
+                    }
                 }
             }
 
@@ -446,7 +547,7 @@ impl KubeController {
                         ),
                     );
 
-                    context = target_context;
+                    previous_context = Some(std::mem::replace(&mut context, target_context));
 
                     if let Some(ns) = target_namespaces {
                         override_namespaces = Some(ns);
@@ -1043,6 +1144,212 @@ mod tests {
 
                 assert_eq!(context.is_err(), true);
             }
+        }
+    }
+
+    mod context_switch_error_message {
+        use super::*;
+
+        /// Runs a subprocess that fails like a broken exec plugin, producing a
+        /// real `std::process::Output` with the given stdout/stderr contents.
+        /// (`std::process::Output` has no public constructor, so spawning a
+        /// subprocess is the only way to build one.)
+        fn failing_exec_output(stdout: &str, stderr: &str) -> std::process::Output {
+            #[cfg(unix)]
+            {
+                let mut script = String::new();
+                if !stdout.is_empty() {
+                    script.push_str(&format!("echo '{stdout}'; "));
+                }
+                if !stderr.is_empty() {
+                    script.push_str(&format!("echo '{stderr}' >&2; "));
+                }
+                script.push_str("exit 1");
+
+                std::process::Command::new("sh")
+                    .args(["-c", &script])
+                    .output()
+                    .unwrap()
+            }
+
+            #[cfg(windows)]
+            {
+                let mut script = String::new();
+                if !stdout.is_empty() {
+                    script.push_str(&format!("echo {stdout} & "));
+                }
+                if !stderr.is_empty() {
+                    script.push_str(&format!("echo {stderr} 1>&2 & "));
+                }
+                script.push_str("exit 1");
+
+                std::process::Command::new("cmd")
+                    .args(["/C", &script])
+                    .output()
+                    .unwrap()
+            }
+        }
+
+        fn auth_exec_error(stdout: &str, stderr: &str) -> anyhow::Error {
+            let out = failing_exec_output(stdout, stderr);
+
+            let auth_error = kube::client::AuthError::AuthExecRun {
+                cmd: r#"KUBERNETES_EXEC_INFO="{\"kind\":\"ExecCredential\"}" sh -c ..."#
+                    .to_string(),
+                status: out.status,
+                out,
+            };
+
+            anyhow::Error::from(kube::Error::Auth(auth_error))
+        }
+
+        #[test]
+        fn execエラーのときプラグインのstderrだけを含む() {
+            let err = auth_exec_error("", "ERROR: credentials expired, please login again");
+
+            let actual = context_switch_error_message("broken", &err);
+
+            assert_eq!(
+                actual,
+                "Failed to switch to context \"broken\": ERROR: credentials expired, please login again"
+            );
+        }
+
+        #[test]
+        fn execエラーのときコマンド文字列やデバッグ出力を含まない() {
+            let err = auth_exec_error("", "some error");
+
+            let actual = context_switch_error_message("broken", &err);
+
+            assert!(!actual.contains("KUBERNETES_EXEC_INFO"));
+            assert!(!actual.contains("ExitStatus"));
+            assert!(!actual.contains("stdout"));
+        }
+
+        #[test]
+        fn execエラー以外のときエラーチェーンにフォールバックする() {
+            let err = anyhow::anyhow!("certificate verify failed");
+
+            let actual = context_switch_error_message("broken", &err);
+
+            assert_eq!(
+                actual,
+                "Failed to switch to context \"broken\": certificate verify failed"
+            );
+        }
+
+        #[test]
+        fn stderrが空のときプラグインのstdoutにフォールバックする() {
+            let err = auth_exec_error("plugin wrote to stdout", "");
+
+            let actual = context_switch_error_message("broken", &err);
+
+            assert_eq!(
+                actual,
+                "Failed to switch to context \"broken\": plugin wrote to stdout"
+            );
+        }
+
+        #[test]
+        fn stdoutもstderrも空のとき終了ステータスにフォールバックする() {
+            let err = auth_exec_error("", "");
+
+            let actual = context_switch_error_message("broken", &err);
+
+            assert!(
+                actual.starts_with(
+                    "Failed to switch to context \"broken\": auth exec command failed with exit"
+                ),
+                "unexpected message: {actual}"
+            );
+            assert!(!actual.contains("KUBERNETES_EXEC_INFO"));
+        }
+    }
+
+    /// Ctrl+Space でキャッシュ済みのコンテキストに切り替えたときの経路。
+    /// クライアントの作成には成功し、その後のリクエストでトークンの更新に失敗する。
+    #[cfg(unix)]
+    mod token_refresh_failure {
+        use kube::config::{
+            AuthInfo,
+            Cluster,
+            Context as KubeContext,
+            ExecConfig,
+            NamedAuthInfo,
+            NamedCluster,
+            NamedContext,
+        };
+
+        use super::*;
+
+        /// 1回目の呼び出しでは期限切れのトークンを返し、2回目（トークンの更新）では失敗する
+        /// exec プラグインを使う kubeconfig を作る。
+        fn kubeconfig_with_expiring_exec_plugin(marker: &std::path::Path) -> Kubeconfig {
+            let marker = marker.display();
+            let script = format!(
+                r#"if [ -e '{marker}' ]; then echo 'ERROR: credentials expired' >&2; exit 1; fi
+touch '{marker}'
+echo '{{"apiVersion":"client.authentication.k8s.io/v1beta1","kind":"ExecCredential","status":{{"token":"dummy","expirationTimestamp":"2000-01-01T00:00:00Z"}}}}'"#
+            );
+
+            Kubeconfig {
+                clusters: vec![NamedCluster {
+                    name: "cluster".into(),
+                    cluster: Some(Cluster {
+                        server: Some("https://127.0.0.1:1".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                auth_infos: vec![NamedAuthInfo {
+                    name: "user".into(),
+                    auth_info: Some(AuthInfo {
+                        exec: Some(ExecConfig {
+                            api_version: Some("client.authentication.k8s.io/v1beta1".into()),
+                            command: Some("sh".into()),
+                            args: Some(vec!["-c".into(), script]),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                contexts: vec![NamedContext {
+                    name: "expired".into(),
+                    context: Some(KubeContext {
+                        cluster: "cluster".into(),
+                        user: Some("user".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                current_context: Some("expired".into()),
+                ..Default::default()
+            }
+        }
+
+        #[tokio::test]
+        async fn トークンの更新に失敗したときもプラグインのstderrだけを含む() {
+            let dir = std::env::temp_dir().join(format!(
+                "kubetui-token-refresh-failure-{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let marker = dir.join("issued");
+            let _ = std::fs::remove_file(&marker);
+
+            let kubeconfig = kubeconfig_with_expiring_exec_plugin(&marker);
+
+            let store = KubeStore::try_from_kubeconfig_with_context(kubeconfig, "expired")
+                .await
+                .unwrap();
+            let client = store.get("expired").unwrap().client.clone();
+
+            let err = fetch_all_namespaces(client).await.unwrap_err();
+
+            let _ = std::fs::remove_dir_all(&dir);
+
+            assert_eq!(trimmed_error_message(&err), "ERROR: credentials expired");
         }
     }
 }
