@@ -153,11 +153,15 @@ fn context_switch_error_message(context: &str, err: &anyhow::Error) -> String {
 /// plugin wrote nothing to stderr, fall back to its stdout and finally to the
 /// exit status, so the raw command line is never shown. Anything else falls
 /// back to the anyhow error chain.
+///
+/// The `AuthError` is looked up directly rather than through `kube::Error`,
+/// because its wrapper differs by path: building a client returns
+/// `kube::Error::Auth`, while a token refresh during a request returns
+/// `kube::Error::Service` wrapping the `AuthError`.
 fn trimmed_error_message(err: &anyhow::Error) -> String {
     for cause in err.chain() {
-        if let Some(kube::Error::Auth(kube::client::AuthError::AuthExecRun {
-            status, out, ..
-        })) = cause.downcast_ref::<kube::Error>()
+        if let Some(kube::client::AuthError::AuthExecRun { status, out, .. }) =
+            cause.downcast_ref::<kube::client::AuthError>()
         {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let stderr = stderr.trim();
@@ -1259,6 +1263,93 @@ mod tests {
                 "unexpected message: {actual}"
             );
             assert!(!actual.contains("KUBERNETES_EXEC_INFO"));
+        }
+    }
+
+    /// Ctrl+Space でキャッシュ済みのコンテキストに切り替えたときの経路。
+    /// クライアントの作成には成功し、その後のリクエストでトークンの更新に失敗する。
+    #[cfg(unix)]
+    mod token_refresh_failure {
+        use kube::config::{
+            AuthInfo,
+            Cluster,
+            Context as KubeContext,
+            ExecConfig,
+            NamedAuthInfo,
+            NamedCluster,
+            NamedContext,
+        };
+
+        use super::*;
+
+        /// 1回目の呼び出しでは期限切れのトークンを返し、2回目（トークンの更新）では失敗する
+        /// exec プラグインを使う kubeconfig を作る。
+        fn kubeconfig_with_expiring_exec_plugin(marker: &std::path::Path) -> Kubeconfig {
+            let marker = marker.display();
+            let script = format!(
+                r#"if [ -e '{marker}' ]; then echo 'ERROR: credentials expired' >&2; exit 1; fi
+touch '{marker}'
+echo '{{"apiVersion":"client.authentication.k8s.io/v1beta1","kind":"ExecCredential","status":{{"token":"dummy","expirationTimestamp":"2000-01-01T00:00:00Z"}}}}'"#
+            );
+
+            Kubeconfig {
+                clusters: vec![NamedCluster {
+                    name: "cluster".into(),
+                    cluster: Some(Cluster {
+                        server: Some("https://127.0.0.1:1".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                auth_infos: vec![NamedAuthInfo {
+                    name: "user".into(),
+                    auth_info: Some(AuthInfo {
+                        exec: Some(ExecConfig {
+                            api_version: Some("client.authentication.k8s.io/v1beta1".into()),
+                            command: Some("sh".into()),
+                            args: Some(vec!["-c".into(), script]),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                contexts: vec![NamedContext {
+                    name: "expired".into(),
+                    context: Some(KubeContext {
+                        cluster: "cluster".into(),
+                        user: Some("user".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                current_context: Some("expired".into()),
+                ..Default::default()
+            }
+        }
+
+        #[tokio::test]
+        async fn トークンの更新に失敗したときもプラグインのstderrだけを含む() {
+            let dir = std::env::temp_dir().join(format!(
+                "kubetui-token-refresh-failure-{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let marker = dir.join("issued");
+            let _ = std::fs::remove_file(&marker);
+
+            let kubeconfig = kubeconfig_with_expiring_exec_plugin(&marker);
+
+            let store = KubeStore::try_from_kubeconfig_with_context(kubeconfig, "expired")
+                .await
+                .unwrap();
+            let client = store.get("expired").unwrap().client.clone();
+
+            let err = fetch_all_namespaces(client).await.unwrap_err();
+
+            let _ = std::fs::remove_dir_all(&dir);
+
+            assert_eq!(trimmed_error_message(&err), "ERROR: credentials expired");
         }
     }
 }
