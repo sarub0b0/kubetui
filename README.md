@@ -78,6 +78,7 @@ Kubetui offers the following features to help you monitor and manage your Kubern
 - **Namespace Multiple Selections**: Select and view multiple namespaces simultaneously.
 - **Context Selection**: Switch the Kubernetes context you operate on (with namespace carry-over / caching).
 - **Adjustable Split Layout**: Toggle vertical/horizontal pane split at runtime (<kbd>Shift+s</kbd>) or at startup (`-s v|h`).
+- **Widget Expansion**: Expand the active widget to fill the whole tab with <kbd>z</kbd>, and adjust the split ratio dynamically with <kbd>+</kbd>/<kbd>-</kbd> (<kbd>0</kbd> resets).
 - **Clipboard Support**: Copy text with the mouse; the backend is selectable (system / OSC52, SSH- and tmux-friendly). See [Clipboard](#clipboard).
 - **Mouse Support**: Click to focus and select, click tabs to switch, scroll with the wheel, and drag to select text for copying.
 - **Incremental Search**: Search within text views with <kbd>/</kbd> and jump between matches with <kbd>n</kbd> / <kbd>N</kbd>.
@@ -534,6 +535,10 @@ ESCAPED_CHAR = "\\" | "\"" | "\'"
 | <kbd>q</kbd>                         | Terminate the app                                                   |
 | <kbd>f</kbd>                         | Open the dialog for selecting multiple API resources                |
 | <kbd>Shift+s</kbd>                   | Toggle the split direction between vertical and horizontal          |
+| <kbd>z</kbd>                         | Toggle expansion of the active widget                               |
+| <kbd>+</kbd>, <kbd>=</kbd>           | Increase the split ratio of the active widget                       |
+| <kbd>-</kbd>, <kbd>_</kbd>           | Decrease the split ratio of the active widget                       |
+| <kbd>0</kbd>                         | Reset the split ratio to the default                                |
 
 ### Key Map
 
