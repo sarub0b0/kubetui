@@ -86,6 +86,8 @@ impl App {
         kube_worker_config.apis_config = ApisConfig::from(config.theme.clone());
         kube_worker_config.yaml_config = YamlConfig::from(config.theme.clone());
 
+        kube_worker_config.poll_interval = build_poll_interval(&config.polling)?;
+
         kube_worker_config.fallback_namespaces =
             config.fallback_namespaces.and_then(|namespaces| {
                 let mut seen = std::collections::HashSet::new();
@@ -162,6 +164,22 @@ impl App {
 
         result
     }
+}
+
+/// Resolve the configured polling interval. tokio::time::interval panics on
+/// a zero period, and a very small period would spin the pollers against the
+/// API server, so zero is rejected here. Huge values are rejected as well:
+/// adding them to a deadline can overflow the clock and panic inside tokio.
+fn build_poll_interval(polling: &crate::config::PollingConfig) -> Result<std::time::Duration> {
+    if polling.interval_secs == 0 {
+        anyhow::bail!("polling.interval_secs must be at least 1");
+    }
+
+    if polling.interval_secs > 3600 {
+        anyhow::bail!("polling.interval_secs must be at most 3600");
+    }
+
+    Ok(std::time::Duration::from_secs(polling.interval_secs))
 }
 
 fn build_pod_highlight_rules(highlights: &[PodHighlightConfig]) -> Vec<PodHighlightRule> {
@@ -862,5 +880,41 @@ mod pod_columns_tests {
             .filter(|s| **s == PodColumnSpec::Builtin(PodColumn::Status))
             .count();
         assert_eq!(status_count, 1);
+    }
+}
+
+#[cfg(test)]
+mod poll_interval_tests {
+    use super::*;
+
+    #[test]
+    fn uses_configured_secs() {
+        let polling = crate::config::PollingConfig { interval_secs: 5 };
+        assert_eq!(
+            build_poll_interval(&polling).unwrap(),
+            std::time::Duration::from_secs(5)
+        );
+    }
+
+    #[test]
+    fn rejects_zero() {
+        let polling = crate::config::PollingConfig { interval_secs: 0 };
+        assert!(build_poll_interval(&polling).is_err());
+    }
+
+    #[test]
+    fn rejects_huge_values() {
+        let polling = crate::config::PollingConfig {
+            interval_secs: u64::MAX,
+        };
+        assert!(build_poll_interval(&polling).is_err());
+    }
+
+    #[test]
+    fn accepts_upper_bound() {
+        let polling = crate::config::PollingConfig {
+            interval_secs: 3600,
+        };
+        assert!(build_poll_interval(&polling).is_ok());
     }
 }

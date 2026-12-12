@@ -253,6 +253,7 @@ pub struct ApiPoller {
     shared_target_api_resources: SharedTargetApiResources,
     shared_api_resources: SharedApiResources,
     config: ApiConfig,
+    poll_interval: std::time::Duration,
 }
 
 impl ApiPoller {
@@ -263,6 +264,7 @@ impl ApiPoller {
         shared_target_api_resources: SharedTargetApiResources,
         shared_api_resources: SharedApiResources,
         config: ApiConfig,
+        poll_interval: std::time::Duration,
     ) -> Self {
         Self {
             tx,
@@ -271,6 +273,7 @@ impl ApiPoller {
             shared_target_api_resources,
             shared_api_resources,
             config,
+            poll_interval,
         }
     }
 }
@@ -285,6 +288,7 @@ impl InfiniteWorker for ApiPoller {
             shared_target_api_resources,
             shared_api_resources,
             config,
+            poll_interval,
         } = self;
 
         match fetch_api_resources(kube_client).await {
@@ -300,7 +304,7 @@ impl InfiniteWorker for ApiPoller {
             }
         }
 
-        let mut interval = tokio::time::interval(time::Duration::from_millis(1000));
+        let mut interval = tokio::time::interval(*poll_interval);
 
         let mut last_tick = Instant::now();
         let tick_rate = time::Duration::from_secs(10);

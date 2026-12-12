@@ -208,6 +208,7 @@ pub struct KubeController {
     yaml_config: YamlConfig,
     default_config_columns: ConfigColumns,
     default_network_columns: NetworkColumns,
+    poll_interval: std::time::Duration,
 }
 
 impl KubeController {
@@ -230,6 +231,7 @@ impl KubeController {
             yaml_config,
             default_config_columns,
             default_network_columns,
+            poll_interval,
         } = config;
 
         let kubeconfig = read_kubeconfig(kubeconfig)?;
@@ -271,6 +273,7 @@ impl KubeController {
             yaml_config,
             default_config_columns,
             default_network_columns,
+            poll_interval,
         })
     }
 
@@ -290,6 +293,7 @@ impl KubeController {
             yaml_config,
             default_config_columns,
             default_network_columns,
+            poll_interval,
         } = self;
 
         let mut override_namespaces: Option<Vec<String>> = None;
@@ -467,6 +471,7 @@ impl KubeController {
                 shared_pod_filter.clone(),
                 client.clone(),
                 pod_config.clone(),
+                poll_interval,
             )
             .spawn();
 
@@ -475,6 +480,7 @@ impl KubeController {
                 shared_node_columns.clone(),
                 shared_node_filter.clone(),
                 client.clone(),
+                poll_interval,
             )
             .spawn();
 
@@ -484,6 +490,7 @@ impl KubeController {
                 shared_config_columns.clone(),
                 shared_config_filter.clone(),
                 client.clone(),
+                poll_interval,
             )
             .spawn();
 
@@ -494,6 +501,7 @@ impl KubeController {
                 shared_network_filter.clone(),
                 client.clone(),
                 shared_api_resources.clone(),
+                poll_interval,
             )
             .spawn();
 
@@ -502,6 +510,7 @@ impl KubeController {
                 shared_target_namespaces.clone(),
                 client.clone(),
                 event_config.clone(),
+                poll_interval,
             )
             .spawn();
 
@@ -512,6 +521,7 @@ impl KubeController {
                 shared_target_api_resources.clone(),
                 shared_api_resources,
                 api_config.clone(),
+                poll_interval,
             )
             .spawn();
 
