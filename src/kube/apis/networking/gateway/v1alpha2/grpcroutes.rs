@@ -2,9 +2,23 @@
 // kopium command: kopium --api-version=v1alpha2 --schema=disabled -f -
 // kopium version: 0.17.2
 
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
+use k8s_openapi::{apimachinery::pkg::apis::meta::v1::Condition, NamespaceResourceScope};
 use kube::CustomResource;
 use serde::{Deserialize, Serialize};
+
+impl k8s_openapi::Resource for GRPCRoute {
+    const API_VERSION: &'static str = "gateway.networking.k8s.io/v1alpha2";
+
+    const GROUP: &'static str = "gateway.networking.k8s.io";
+
+    const KIND: &'static str = "GRPCRoute";
+
+    const VERSION: &'static str = "v1alpha2";
+
+    const URL_PATH_SEGMENT: &'static str = "grpcroutes";
+
+    type Scope = NamespaceResourceScope;
+}
 
 #[derive(CustomResource, Serialize, Deserialize, Clone, Debug)]
 #[kube(
