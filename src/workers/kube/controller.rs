@@ -12,7 +12,7 @@ use tokio::{
 };
 
 use crate::{
-    error::{ErrorSource, NotifyError},
+    error::{ActionError, ErrorSource, NotifyError},
     features::{
         api_resources::{
             kube::{ApiConfig, ApiPoller, ApiResource, ApiResources, SharedApiResources},
@@ -135,11 +135,28 @@ async fn fetch_all_namespaces(client: KubeClient) -> Result<Vec<String>> {
     Ok(ns_list.iter().map(|ns| ns.name_any()).collect())
 }
 
-/// Builds the user-facing message for a failed context switch.
-fn context_switch_error_message(context: &str, err: &anyhow::Error) -> String {
-    format!(
-        "Failed to switch to context \"{context}\": {}",
-        trimmed_error_message(err)
+/// Builds the user-facing [`ActionError`] for a failed context switch.
+fn context_switch_action_error(
+    target_context: &str,
+    current_context: &str,
+    err: &anyhow::Error,
+) -> ActionError {
+    ActionError::new(
+        ErrorSource::Context,
+        format!(
+            "Failed to switch to context \"{target_context}\". Still using \"{current_context}\"."
+        ),
+        trimmed_error_message(err),
+    )
+}
+
+/// Builds the user-facing [`ActionError`] when fetching the resource list for a
+/// selected YAML kind fails.
+fn yaml_resource_list_action_error(resource: &ApiResource, err: &anyhow::Error) -> ActionError {
+    ActionError::new(
+        ErrorSource::Yaml,
+        format!("Failed to fetch resources for \"{resource}\"."),
+        trimmed_error_message(err),
     )
 }
 
@@ -307,17 +324,14 @@ impl KubeController {
                         // Build the user-facing message before wrapping the
                         // error, or the context prefix ends up duplicated in
                         // the fallback chain output.
-                        let display_message = context_switch_error_message(&context, &err);
+                        let action_error = context_switch_action_error(&context, &prev, &err);
 
                         let err =
                             err.context(format!("Failed to initialize context \"{context}\""));
 
                         logger!(warn, "{err:#}");
 
-                        let _ = tx.send(Message::Error(NotifyError::new(
-                            ErrorSource::Context,
-                            display_message,
-                        )));
+                        let _ = tx.send(Message::Error(NotifyError::Action(action_error)));
 
                         context = prev;
                         override_namespaces = None;
@@ -350,7 +364,7 @@ impl KubeController {
                     Ok(namespaces) => Some(namespaces),
                     Err(err) => {
                         crate::logger!(warn, "Failed to fetch namespaces: {err:#}. Falling back to stored namespaces: {stored_target_namespaces:?}");
-                        let _ = tx.send(Message::Error(NotifyError::new(
+                        let _ = tx.send(Message::Error(NotifyError::background(
                             ErrorSource::Namespace,
                             format!(
                                 "Failed to fetch namespaces: {}, using stored namespaces",
@@ -371,7 +385,7 @@ impl KubeController {
                     if found_namespaces.is_empty() {
                         // まったく存在しない場合：ストアにフォールバック
                         crate::logger!(warn, "No namespaces found: {not_found_namespaces:?}. Falling back to stored namespaces: {stored_target_namespaces:?}");
-                        let _ = tx.send(Message::Error(NotifyError::new(
+                        let _ = tx.send(Message::Error(NotifyError::background(
                             ErrorSource::Namespace,
                             format!(
                                 "Namespaces {:?} not found, using stored namespaces",
@@ -383,7 +397,7 @@ impl KubeController {
                         // 一部またはすべて存在する場合：存在するもののみを使用
                         if !not_found_namespaces.is_empty() {
                             crate::logger!(warn, "Some namespaces not found: {not_found_namespaces:?}. Using available namespaces: {found_namespaces:?}");
-                            let _ = tx.send(Message::Error(NotifyError::new(
+                            let _ = tx.send(Message::Error(NotifyError::background(
                                 ErrorSource::Namespace,
                                 format!(
                                     "Some namespaces not found: {:?}, using: {:?}",
@@ -554,7 +568,7 @@ impl KubeController {
                     }
                 }
                 Err(e) => {
-                    tx.send(Message::Error(NotifyError::from_anyhow(
+                    tx.send(Message::Error(NotifyError::background_from_anyhow(
                         ErrorSource::Worker,
                         &anyhow::Error::from(e).context("KubeProcess Error"),
                     )))?;
@@ -918,15 +932,30 @@ impl Worker for EventController {
 
                                     let fetched_data = FetchResourceList::new(
                                         kube_client,
-                                        req,
+                                        req.clone(),
                                         &api_resources,
                                         &target_namespaces,
                                     )
                                     .fetch()
                                     .await;
 
-                                    tx.send(YamlResponse::Resource(fetched_data).into())
-                                        .expect("Failed to send YamlResponse::Resource");
+                                    match fetched_data {
+                                        Ok(list) => {
+                                            tx.send(YamlResponse::Resource(list).into())
+                                                .expect("Failed to send YamlResponse::Resource");
+                                        }
+                                        Err(err) => {
+                                            logger!(
+                                                warn,
+                                                "Failed to fetch resources for \"{req}\": {err:#}"
+                                            );
+                                            let action_error =
+                                                yaml_resource_list_action_error(&req, &err);
+                                            let _ = tx.send(Message::Error(NotifyError::Action(
+                                                action_error,
+                                            )));
+                                        }
+                                    }
                                 }
                                 Yaml(req) => {
                                     if let Some(handler) = yaml_handler {
@@ -1147,7 +1176,7 @@ mod tests {
         }
     }
 
-    mod context_switch_error_message {
+    mod context_switch_action_error_tests {
         use super::*;
 
         /// Runs a subprocess that fails like a broken exec plugin, producing a
@@ -1159,10 +1188,10 @@ mod tests {
             {
                 let mut script = String::new();
                 if !stdout.is_empty() {
-                    script.push_str(&format!("echo '{stdout}'; "));
+                    script.push_str(&format!("printf '%s\\n' '{stdout}'; "));
                 }
                 if !stderr.is_empty() {
-                    script.push_str(&format!("echo '{stderr}' >&2; "));
+                    script.push_str(&format!("printf '%s\\n' '{stderr}' >&2; "));
                 }
                 script.push_str("exit 1");
 
@@ -1207,62 +1236,119 @@ mod tests {
         fn execエラーのときプラグインのstderrだけを含む() {
             let err = auth_exec_error("", "ERROR: credentials expired, please login again");
 
-            let actual = context_switch_error_message("broken", &err);
+            let actual = context_switch_action_error("broken", "kind-dev", &err);
+
+            assert_eq!(actual.source, ErrorSource::Context);
+            assert_eq!(
+                actual.summary,
+                "Failed to switch to context \"broken\". Still using \"kind-dev\"."
+            );
+            assert_eq!(
+                actual.details,
+                "ERROR: credentials expired, please login again"
+            );
+        }
+
+        #[test]
+        fn preserves_multiline_and_indentation_of_exec_error() {
+            let multiline = "ERROR: (gcloud.config.config-helper) You do not currently have an active account selected.\nPlease run:\n\n  $ gcloud auth login";
+            let err = auth_exec_error("", multiline);
+
+            let actual = context_switch_action_error("gke_xxx", "kind-dev", &err);
 
             assert_eq!(
-                actual,
-                "Failed to switch to context \"broken\": ERROR: credentials expired, please login again"
+                actual.summary,
+                "Failed to switch to context \"gke_xxx\". Still using \"kind-dev\"."
             );
+            assert_eq!(actual.details, multiline);
         }
 
         #[test]
         fn execエラーのときコマンド文字列やデバッグ出力を含まない() {
             let err = auth_exec_error("", "some error");
 
-            let actual = context_switch_error_message("broken", &err);
+            let actual = context_switch_action_error("broken", "kind-dev", &err);
 
-            assert!(!actual.contains("KUBERNETES_EXEC_INFO"));
-            assert!(!actual.contains("ExitStatus"));
-            assert!(!actual.contains("stdout"));
+            assert!(!actual.summary.contains("KUBERNETES_EXEC_INFO"));
+            assert!(!actual.details.contains("KUBERNETES_EXEC_INFO"));
+            assert!(!actual.details.contains("ExitStatus"));
+            assert!(!actual.details.contains("stdout"));
         }
 
         #[test]
         fn execエラー以外のときエラーチェーンにフォールバックする() {
             let err = anyhow::anyhow!("certificate verify failed");
 
-            let actual = context_switch_error_message("broken", &err);
+            let actual = context_switch_action_error("broken", "kind-dev", &err);
 
             assert_eq!(
-                actual,
-                "Failed to switch to context \"broken\": certificate verify failed"
+                actual.summary,
+                "Failed to switch to context \"broken\". Still using \"kind-dev\"."
             );
+            assert_eq!(actual.details, "certificate verify failed");
         }
 
         #[test]
         fn stderrが空のときプラグインのstdoutにフォールバックする() {
             let err = auth_exec_error("plugin wrote to stdout", "");
 
-            let actual = context_switch_error_message("broken", &err);
+            let actual = context_switch_action_error("broken", "kind-dev", &err);
 
             assert_eq!(
-                actual,
-                "Failed to switch to context \"broken\": plugin wrote to stdout"
+                actual.summary,
+                "Failed to switch to context \"broken\". Still using \"kind-dev\"."
             );
+            assert_eq!(actual.details, "plugin wrote to stdout");
         }
 
         #[test]
         fn stdoutもstderrも空のとき終了ステータスにフォールバックする() {
             let err = auth_exec_error("", "");
 
-            let actual = context_switch_error_message("broken", &err);
+            let actual = context_switch_action_error("broken", "kind-dev", &err);
 
-            assert!(
-                actual.starts_with(
-                    "Failed to switch to context \"broken\": auth exec command failed with exit"
-                ),
-                "unexpected message: {actual}"
+            assert_eq!(
+                actual.summary,
+                "Failed to switch to context \"broken\". Still using \"kind-dev\"."
             );
-            assert!(!actual.contains("KUBERNETES_EXEC_INFO"));
+            assert!(
+                actual
+                    .details
+                    .starts_with("auth exec command failed with exit"),
+                "unexpected details: {}",
+                actual.details
+            );
+            assert!(!actual.details.contains("KUBERNETES_EXEC_INFO"));
+        }
+
+        #[test]
+        fn builds_action_error_for_yaml_resource_fetch_failure() {
+            let core_res = ApiResource::Api {
+                name: "pods".to_string(),
+                version: "v1".to_string(),
+                scope: kube::discovery::Scope::Namespaced,
+            };
+            let err = anyhow::anyhow!("forbidden");
+            let actual = yaml_resource_list_action_error(&core_res, &err);
+            assert_eq!(actual.source, ErrorSource::Yaml);
+            assert_eq!(actual.summary, "Failed to fetch resources for \"pods\".");
+            assert_eq!(actual.details, "forbidden");
+
+            let apis_res = ApiResource::Apis {
+                name: "deployments".to_string(),
+                group: "apps".to_string(),
+                version: "v1".to_string(),
+                preferred_version: true,
+                scope: kube::discovery::Scope::Namespaced,
+            };
+            let exec_err = auth_exec_error("", "ERROR: token expired");
+            let actual = yaml_resource_list_action_error(&apis_res, &exec_err);
+            assert_eq!(actual.source, ErrorSource::Yaml);
+            assert_eq!(
+                actual.summary,
+                "Failed to fetch resources for \"deployments.apps (*v1)\"."
+            );
+            assert_eq!(actual.details, "ERROR: token expired");
         }
     }
 
