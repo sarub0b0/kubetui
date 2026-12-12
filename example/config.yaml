@@ -175,7 +175,15 @@ theme:
 
   ## Pod view
   pod:
-    ## Highlights according to the status of the pod
+    ## Row coloring rules. Two forms are supported:
+    ##
+    ##   - status: <regex>            (legacy) matches against the Status column
+    ##   - column: <name> + match: <regex>
+    ##       matches against any builtin column (name, ready, status, restarts,
+    ##       age, ip, node, ...) or a label column defined in label_columns.
+    ##
+    ## Rules are matched against the raw API response, so the targeted column
+    ## does not need to be displayed. The first matching rule wins.
     highlights:
       - status: Running # Regex
         fg_color: default
@@ -183,6 +191,10 @@ theme:
         fg_color: green
       - status: (BackOff|Err|Unknown)
         fg_color: red
+      ## Example: color pods by label value (requires the label column below)
+      # - column: app
+      #   match: nginx
+      #   fg_color: blue
     ## Name of the column preset to use when starting the application if no CLI flag is given
     default_preset: minimal
     ## Define multiple column presets which can be selected by name
@@ -237,6 +249,12 @@ theme:
 
   ## Node view
   node:
+    ## Row coloring rules (same schema as pod.highlights). Nodes are not
+    ## colored unless rules are configured.
+    # highlights:
+    #   - column: status
+    #     match: NotReady
+    #     fg_color: red
     ## Name of the column preset to use at startup.
     default_preset: default
     ## Register node labels as columns. Each entry maps a short `name`

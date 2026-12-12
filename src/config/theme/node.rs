@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::LabelColumnConfig;
+use super::{HighlightConfig, LabelColumnConfig};
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct NodeThemeConfig {
@@ -14,6 +14,11 @@ pub struct NodeThemeConfig {
 
     /// Registry of label columns: `name` (reference/header) -> `label` (key).
     pub label_columns: Option<Vec<LabelColumnConfig>>,
+
+    /// Row coloring rules (same schema as `theme.pod.highlights`). Empty by
+    /// default; nodes are not colored unless configured.
+    #[serde(default)]
+    pub highlights: Vec<HighlightConfig>,
 }
 
 #[cfg(test)]
