@@ -50,6 +50,10 @@ const LEFT_HELP_TEXT: &[HelpBlock] = &[
                 desc: "open yaml dialog",
             },
             KeyBindings {
+                keys: &["e"],
+                desc: "open notifications dialog",
+            },
+            KeyBindings {
                 keys: &["q", "Esc"],
                 desc: "quit",
             },

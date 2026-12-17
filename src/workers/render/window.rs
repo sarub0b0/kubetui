@@ -27,6 +27,7 @@ use crate::{
             HELP_DIALOG_ID,
             MULTIPLE_NAMESPACES_DIALOG_ID,
             NETWORK_WIDGET_ID,
+            NOTIFICATION_DIALOG_ID,
             POD_WIDGET_ID,
             SINGLE_NAMESPACE_DIALOG_ID,
             YAML_DIALOG_ID,
@@ -50,6 +51,7 @@ use crate::{
             NetworkLabelColumn,
         },
         node::{view::NodeTab, NodeColumns, NodeLabelColumn},
+        notification::{ErrorDialog, NotificationDialog},
         pod::{view::PodTab, PodColumns, PodLabelColumn},
         yaml::view::YamlTab,
     },
@@ -178,6 +180,18 @@ impl WindowInit {
 
         let builder = builder.action('h', open_help).action('?', open_help);
         let builder = builder.action('y', open_yaml);
+        let builder = builder.action('e', move |w: &mut Window| {
+            match w.opening_dialog_id() {
+                // Toggle off when already open, preserving scroll/search
+                // state instead of resetting it by reopening.
+                Some(NOTIFICATION_DIALOG_ID) => w.close_dialog(),
+                // Another dialog (e.g. the modal error dialog) is open;
+                // opening the notifications would silently replace it.
+                Some(_) => {}
+                None => w.open_notification_dialog(NOTIFICATION_DIALOG_ID),
+            }
+            EventResult::Nop
+        });
 
         //　分割方向を変更する
         let toggle_split_direction = move |w: &mut Window| {
@@ -324,6 +338,14 @@ impl WindowInit {
             widget: yaml_dialog,
         } = YamlDialog::new(&clipboard, self.theme.clone());
 
+        let ErrorDialog {
+            widget: error_dialog,
+        } = ErrorDialog::new(&clipboard, self.theme.clone());
+
+        let NotificationDialog {
+            widget: notification_dialog,
+        } = NotificationDialog::new(&clipboard, self.theme.clone());
+
         // Init Window
         let tabs = vec![
             pod_tab,
@@ -356,6 +378,8 @@ impl WindowInit {
             node_columns_dialog,
             node_filter_help_dialog,
             yaml_dialog,
+            error_dialog,
+            notification_dialog,
         ];
 
         let dialogs: Vec<Dialog> = dialog_widgets
