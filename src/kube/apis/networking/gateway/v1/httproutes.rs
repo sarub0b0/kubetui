@@ -20,6 +20,10 @@ impl k8s_openapi::Resource for HTTPRoute {
     type Scope = k8s_openapi::NamespaceResourceScope;
 }
 
+impl k8s_openapi::ListableResource for HTTPRoute {
+    const LIST_KIND: &'static str = "HTTPRouteList";
+}
+
 #[derive(CustomResource, Serialize, Deserialize, Clone, Debug, Default)]
 #[kube(
     group = "gateway.networking.k8s.io",
