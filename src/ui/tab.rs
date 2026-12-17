@@ -27,6 +27,8 @@ pub struct Tab<'a> {
     dragging_widget_index: Option<usize>,
     error_states: HashMap<String, Vec<String>>,
     error_theme: ErrorTheme,
+    /// アクティブなウィジェットをタブ全体に広げるモード
+    expanded: bool,
 }
 
 #[allow(dead_code)]
@@ -58,6 +60,7 @@ impl<'a> Tab<'a> {
             dragging_widget_index: None,
             error_states: HashMap::new(),
             error_theme: ErrorTheme::default(),
+            expanded: false,
         }
     }
 
@@ -107,6 +110,8 @@ impl<'a> Tab<'a> {
 
         self.active_widget_index =
             (self.active_widget_index + 1) % self.activatable_widget_indices.len();
+
+        self.reflow();
     }
 
     pub fn activate_prev_widget(&mut self) {
@@ -116,6 +121,8 @@ impl<'a> Tab<'a> {
 
         self.active_widget_index =
             (self.active_widget_index + activatable_widget_len - 1) % activatable_widget_len;
+
+        self.reflow();
     }
 
     pub fn active_widget_id(&self) -> &str {
@@ -132,7 +139,51 @@ impl<'a> Tab<'a> {
 
     pub fn update_chunk(&mut self, chunk: Rect) {
         self.chunk = chunk;
-        self.layout.update_chunk(chunk, &mut self.widgets);
+        self.reflow();
+    }
+
+    /// ウィジェットの配置を現在の状態に合わせて更新する。
+    /// 拡大モードのときはアクティブなウィジェットだけをタブ全体に広げ、
+    /// それ以外のときはレイアウト定義にしたがって配置する。
+    fn reflow(&mut self) {
+        if self.expanded {
+            let index = self.active_widget_index;
+            if let Some(widget) = self.widgets.get_mut(index) {
+                widget.update_chunk(self.chunk);
+            }
+        } else {
+            self.layout.update_chunk(self.chunk, &mut self.widgets);
+        }
+    }
+
+    /// ウィジェットの拡大モードを切り替える。
+    /// 拡大モードではアクティブなウィジェットがタブ全体に描画される。
+    pub fn toggle_expansion(&mut self) {
+        self.expanded = !self.expanded;
+
+        self.reflow();
+    }
+
+    /// アクティブなウィジェットを含む分割要素の比率を `delta`
+    /// パーセントポイント増減する。
+    pub fn adjust_ratio(&mut self, delta: i16) {
+        self.layout.adjust_ratio(
+            self.active_widget_index,
+            delta,
+            self.chunk,
+            &mut self.widgets,
+        );
+
+        // 拡大モードのときはアクティブなウィジェットをタブ全体に広げ直す
+        self.reflow();
+    }
+
+    /// 分割比率の調整をリセットしてデフォルトに戻す。
+    pub fn reset_ratio(&mut self) {
+        self.layout.reset_ratio(self.chunk, &mut self.widgets);
+
+        // 拡大モードのときはアクティブなウィジェットをタブ全体に広げ直す
+        self.reflow();
     }
 
     pub fn activate_widget_by_id(&mut self, id: &str) {
@@ -140,6 +191,8 @@ impl<'a> Tab<'a> {
             self.clear_mouse_over();
 
             self.active_widget_index = index;
+
+            self.reflow();
         }
     }
 
@@ -157,6 +210,13 @@ impl<'a> Tab<'a> {
 
     pub fn on_mouse_event(&mut self, ev: MouseEvent) -> EventResult {
         let pos = ev.position();
+
+        // 拡大モードではアクティブなウィジェットだけが描画されているため、
+        // マウスイベントはすべてそのウィジェットに送る
+        if self.expanded {
+            let index = self.active_widget_index;
+            return self.widgets[index].on_mouse_event(ev);
+        }
 
         let active_widget_id = self.active_widget_id().to_string();
 
@@ -206,6 +266,9 @@ impl<'a> Tab<'a> {
     pub fn toggle_split_direction(&mut self) {
         self.layout
             .toggle_split_direction(self.chunk, &mut self.widgets);
+
+        // 拡大モードのときはアクティブなウィジェットをタブ全体に広げ直す
+        self.reflow();
     }
 }
 
@@ -215,8 +278,14 @@ impl Tab<'_> {
         let mouse_over_index = self.mouse_over_widget_index;
         let error_theme = &self.error_theme;
         let error_states = &self.error_states;
+        let expanded = self.expanded;
 
         self.widgets.iter_mut().enumerate().for_each(|(i, w)| {
+            // 拡大モードではアクティブなウィジェットだけを描画する
+            if expanded && i != active_index {
+                return;
+            }
+
             let is_active = i == active_index;
             let is_mouse_over = mouse_over_index.is_some_and(|idx| idx == i);
 
@@ -239,6 +308,13 @@ mod layout {
 
     use super::{Widget, WidgetTrait as _};
 
+    /// 分割比率の下限・上限 (%)。ウィジェットが極端に潰れないようにする。
+    const RATIO_MIN: u16 = 20;
+    const RATIO_MAX: u16 = 80;
+
+    /// 比率調整の増減幅 (パーセントポイント)
+    pub const RATIO_STEP: i16 = 10;
+
     pub struct TabLayout {
         /// Callback to generate the nested widget layout.
         /// The callback takes the current direction and returns the nested widget layout.
@@ -249,6 +325,10 @@ mod layout {
 
         /// The current nested widget layout.
         current_layout: NestedWidgetLayout,
+
+        /// ユーザーが調整したルート分割の比率 (先頭要素のパーセント)。
+        /// None のときはレイアウト定義のデフォルトを使う。
+        ratio: Option<u16>,
     }
 
     impl TabLayout {
@@ -262,6 +342,7 @@ mod layout {
                 layout_fn: Rc::new(layout_fn),
                 current_direction: direction,
                 current_layout,
+                ratio: None,
             }
         }
 
@@ -272,6 +353,8 @@ mod layout {
             };
 
             self.current_layout = self.update_layout();
+
+            self.apply_ratio();
 
             self.update_chunk(chunk, widgets);
         }
@@ -287,6 +370,79 @@ mod layout {
         fn update_layout(&self) -> NestedWidgetLayout {
             (self.layout_fn)(self.current_direction)
         }
+
+        /// アクティブなウィジェットを含むルート要素の比率を `delta`
+        /// パーセントポイント増減する。もう一方の要素は逆に増減する。
+        ///
+        /// ルート要素が2つのパーセント制約でない場合 (単一ウィジェットの
+        /// タブなど) は何もしない。
+        pub fn adjust_ratio(
+            &mut self,
+            active_widget_index: usize,
+            delta: i16,
+            chunk: Rect,
+            widgets: &mut [Widget<'_>],
+        ) {
+            let constraints = self.current_layout.root_constraints();
+
+            let [Constraint::Percentage(first), Constraint::Percentage(_)] = constraints else {
+                return;
+            };
+
+            let Some(active_element) = self
+                .current_layout
+                .root_element_index_of(active_widget_index)
+            else {
+                return;
+            };
+
+            let base = self.ratio.unwrap_or(*first) as i16;
+
+            let delta = match active_element {
+                0 => delta,
+                _ => -delta,
+            };
+
+            let new_ratio = (base + delta).clamp(RATIO_MIN as i16, RATIO_MAX as i16) as u16;
+
+            self.ratio = Some(new_ratio);
+
+            self.apply_ratio();
+
+            self.update_chunk(chunk, widgets);
+        }
+
+        /// 比率の調整をリセットしてレイアウト定義のデフォルトに戻す。
+        pub fn reset_ratio(&mut self, chunk: Rect, widgets: &mut [Widget<'_>]) {
+            if self.ratio.is_none() {
+                return;
+            }
+
+            self.ratio = None;
+
+            self.current_layout = self.update_layout();
+
+            self.update_chunk(chunk, widgets);
+        }
+
+        /// 調整済みの比率を現在のレイアウトに反映する。
+        fn apply_ratio(&mut self) {
+            let Some(ratio) = self.ratio else {
+                return;
+            };
+
+            let constraints = self.current_layout.root_constraints();
+
+            if matches!(
+                constraints,
+                [Constraint::Percentage(_), Constraint::Percentage(_)]
+            ) {
+                self.current_layout.override_root_constraints(vec![
+                    Constraint::Percentage(ratio),
+                    Constraint::Percentage(100 - ratio),
+                ]);
+            }
+        }
     }
 
     pub enum LayoutElement {
@@ -298,6 +454,7 @@ mod layout {
 
     pub struct NestedWidgetLayout {
         layout: Layout,
+        constraints: Vec<Constraint>,
         elements: Vec<LayoutElement>,
     }
 
@@ -305,6 +462,7 @@ mod layout {
         fn default() -> Self {
             Self {
                 layout: Layout::default().constraints([Constraint::Percentage(100)]),
+                constraints: vec![Constraint::Percentage(100)],
                 elements: Default::default(),
             }
         }
@@ -327,10 +485,42 @@ mod layout {
                 .map(|NestedLayoutElement(constraint, element)| (constraint, element))
                 .unzip();
 
-            self.layout = self.layout.constraints(constraints);
+            self.layout = self.layout.constraints(constraints.clone());
+            self.constraints = constraints;
             self.elements = elements;
 
             self
+        }
+
+        /// ルート要素の制約を返す。
+        pub fn root_constraints(&self) -> &[Constraint] {
+            &self.constraints
+        }
+
+        /// ルート要素の制約を上書きする。要素の個数が変わらないこと。
+        pub fn override_root_constraints(&mut self, constraints: Vec<Constraint>) {
+            self.layout = std::mem::take(&mut self.layout).constraints(constraints.clone());
+            self.constraints = constraints;
+        }
+
+        /// 指定したウィジェットを含むルート要素のインデックスを返す。
+        /// ネストされたレイアウトの中も再帰的に探す。
+        pub fn root_element_index_of(&self, widget_index: usize) -> Option<usize> {
+            self.elements.iter().position(|element| {
+                match element {
+                    LayoutElement::WidgetIndex(i) => *i == widget_index,
+                    LayoutElement::NestedElement(nested) => nested.contains_widget(widget_index),
+                }
+            })
+        }
+
+        fn contains_widget(&self, widget_index: usize) -> bool {
+            self.elements.iter().any(|element| {
+                match element {
+                    LayoutElement::WidgetIndex(i) => *i == widget_index,
+                    LayoutElement::NestedElement(nested) => nested.contains_widget(widget_index),
+                }
+            })
         }
 
         fn split(&self, chunk: Rect) -> Rc<[Rect]> {
@@ -351,6 +541,286 @@ mod layout {
                         }
                     }
                 });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::layout::{Constraint, Direction};
+
+    use super::*;
+    use crate::ui::widget::Text;
+
+    /// Pod タブと同じ構造のレイアウトを作る。
+    /// - ルート: [WidgetIndex(0), Nested([WidgetIndex(1), WidgetIndex(2)])]
+    /// - Vertical: 45/55, Horizontal: 50/50
+    fn pod_like_layout(direction: Direction) -> NestedWidgetLayout {
+        let (first, second) = match direction {
+            Direction::Horizontal => (Constraint::Percentage(50), Constraint::Percentage(50)),
+            Direction::Vertical => (Constraint::Percentage(45), Constraint::Percentage(55)),
+        };
+
+        NestedWidgetLayout::default()
+            .direction(direction)
+            .nested_widget_layout([
+                NestedLayoutElement(first, LayoutElement::WidgetIndex(0)),
+                NestedLayoutElement(
+                    second,
+                    LayoutElement::NestedElement(
+                        NestedWidgetLayout::default()
+                            .direction(Direction::Vertical)
+                            .nested_widget_layout([
+                                NestedLayoutElement(
+                                    Constraint::Length(3),
+                                    LayoutElement::WidgetIndex(1),
+                                ),
+                                NestedLayoutElement(
+                                    Constraint::Min(3),
+                                    LayoutElement::WidgetIndex(2),
+                                ),
+                            ]),
+                    ),
+                ),
+            ])
+    }
+
+    fn text_widget(id: &str) -> Widget<'static> {
+        Text::builder().id(id).build().into()
+    }
+
+    fn pod_like_tab(direction: Direction) -> Tab<'static> {
+        Tab::new(
+            "test",
+            "Test",
+            vec![
+                text_widget("widget-0"),
+                text_widget("widget-1"),
+                text_widget("widget-2"),
+            ],
+            TabLayout::new(pod_like_layout, direction),
+        )
+    }
+
+    fn chunk_of(tab: &Tab, index: usize) -> Rect {
+        tab.as_ref_widgets()[index].chunk()
+    }
+
+    mod ratio {
+        use super::*;
+
+        #[test]
+        fn デフォルトの比率で分割される() {
+            let mut tab = pod_like_tab(Direction::Vertical);
+
+            tab.update_chunk(Rect::new(0, 0, 100, 100));
+
+            assert_eq!(chunk_of(&tab, 0).height, 45);
+
+            // ログ側 (55行) のうちクエリ入力が3行
+            assert_eq!(chunk_of(&tab, 1).height, 3);
+            assert_eq!(chunk_of(&tab, 2).height, 52);
+        }
+
+        #[test]
+        fn ルート要素0のウィジェットがアクティブなとき要素0が増える() {
+            let mut tab = pod_like_tab(Direction::Vertical);
+
+            tab.update_chunk(Rect::new(0, 0, 100, 100));
+
+            // widget-0 はルート要素0 → 45 + 10 = 55
+            tab.activate_widget_by_id("widget-0");
+            tab.adjust_ratio(RATIO_STEP);
+
+            assert_eq!(chunk_of(&tab, 0).height, 55);
+            assert_eq!(chunk_of(&tab, 1).height + chunk_of(&tab, 2).height, 45);
+        }
+
+        #[test]
+        fn ルート要素1のウィジェットがアクティブなとき要素1が増える() {
+            let mut tab = pod_like_tab(Direction::Vertical);
+
+            tab.update_chunk(Rect::new(0, 0, 100, 100));
+
+            // widget-2 はネストの中だがルート要素1に属する → 要素1が 55 + 10 = 65
+            tab.activate_widget_by_id("widget-2");
+            tab.adjust_ratio(RATIO_STEP);
+
+            assert_eq!(chunk_of(&tab, 0).height, 35);
+            assert_eq!(chunk_of(&tab, 1).height + chunk_of(&tab, 2).height, 65);
+        }
+
+        #[test]
+        fn ネストされた入力ウィジェットでもルート要素が正しく解決される() {
+            let mut tab = pod_like_tab(Direction::Vertical);
+
+            tab.update_chunk(Rect::new(0, 0, 100, 100));
+
+            // widget-1 (クエリ入力) もネスト経由でルート要素1
+            tab.activate_widget_by_id("widget-1");
+            tab.adjust_ratio(RATIO_STEP);
+
+            assert_eq!(chunk_of(&tab, 0).height, 35);
+        }
+
+        #[test]
+        fn 比率は上下限にクランプされる() {
+            let mut tab = pod_like_tab(Direction::Vertical);
+
+            tab.update_chunk(Rect::new(0, 0, 100, 100));
+
+            tab.activate_widget_by_id("widget-0");
+
+            for _ in 0..10 {
+                tab.adjust_ratio(RATIO_STEP);
+            }
+
+            assert_eq!(chunk_of(&tab, 0).height, 80);
+
+            for _ in 0..20 {
+                tab.adjust_ratio(-RATIO_STEP);
+            }
+
+            assert_eq!(chunk_of(&tab, 0).height, 20);
+        }
+
+        #[test]
+        fn リセットでデフォルトに戻る() {
+            let mut tab = pod_like_tab(Direction::Vertical);
+
+            tab.update_chunk(Rect::new(0, 0, 100, 100));
+
+            tab.activate_widget_by_id("widget-0");
+            tab.adjust_ratio(RATIO_STEP);
+            assert_eq!(chunk_of(&tab, 0).height, 55);
+
+            tab.reset_ratio();
+            assert_eq!(chunk_of(&tab, 0).height, 45);
+        }
+
+        #[test]
+        fn 分割方向を切り替えても比率が維持される() {
+            let mut tab = pod_like_tab(Direction::Vertical);
+
+            tab.update_chunk(Rect::new(0, 0, 100, 100));
+
+            // 45 → 55 に調整
+            tab.activate_widget_by_id("widget-0");
+            tab.adjust_ratio(RATIO_STEP);
+
+            // Horizontal に切り替え。デフォルトは 50/50 だが調整済みの 55 が引き継がれる
+            tab.layout
+                .toggle_split_direction(tab.chunk, &mut tab.widgets);
+
+            assert_eq!(chunk_of(&tab, 0).width, 55);
+
+            // ネスト内は縦積みなので各ウィジェットの幅は要素1の幅 (45) と同じ
+            assert_eq!(chunk_of(&tab, 1).width, 45);
+            assert_eq!(chunk_of(&tab, 2).width, 45);
+        }
+
+        #[test]
+        fn 未調整なら方向切り替えでその方向のデフォルトになる() {
+            let mut tab = pod_like_tab(Direction::Vertical);
+
+            tab.update_chunk(Rect::new(0, 0, 100, 100));
+
+            tab.layout
+                .toggle_split_direction(tab.chunk, &mut tab.widgets);
+
+            assert_eq!(chunk_of(&tab, 0).width, 50);
+        }
+    }
+
+    mod expansion {
+        use super::*;
+
+        #[test]
+        fn 拡大するとアクティブなウィジェットがタブ全体に広がる() {
+            let mut tab = pod_like_tab(Direction::Vertical);
+
+            tab.update_chunk(Rect::new(0, 0, 100, 100));
+
+            tab.activate_widget_by_id("widget-2");
+            tab.toggle_expansion();
+
+            assert_eq!(chunk_of(&tab, 2), Rect::new(0, 0, 100, 100));
+        }
+
+        #[test]
+        fn 拡大中にアクティブを切り替えると新しいウィジェットが全体に広がる() {
+            let mut tab = pod_like_tab(Direction::Vertical);
+
+            tab.update_chunk(Rect::new(0, 0, 100, 100));
+
+            tab.activate_widget_by_id("widget-2");
+            tab.toggle_expansion();
+
+            tab.activate_widget_by_id("widget-0");
+
+            assert_eq!(chunk_of(&tab, 0), Rect::new(0, 0, 100, 100));
+        }
+
+        #[test]
+        fn 拡大を解除するとレイアウトに戻る() {
+            let mut tab = pod_like_tab(Direction::Vertical);
+
+            tab.update_chunk(Rect::new(0, 0, 100, 100));
+
+            tab.activate_widget_by_id("widget-0");
+            tab.toggle_expansion();
+            tab.toggle_expansion();
+
+            assert_eq!(chunk_of(&tab, 0).height, 45);
+            assert_eq!(chunk_of(&tab, 2).height, 52);
+        }
+
+        #[test]
+        fn 拡大中に分割方向を切り替えてもタブ全体に広がったまま() {
+            let mut tab = pod_like_tab(Direction::Vertical);
+
+            tab.update_chunk(Rect::new(0, 0, 100, 100));
+
+            tab.activate_widget_by_id("widget-2");
+            tab.toggle_expansion();
+
+            tab.toggle_split_direction();
+
+            assert_eq!(chunk_of(&tab, 2), Rect::new(0, 0, 100, 100));
+        }
+
+        #[test]
+        fn 拡大中に比率を調整してもタブ全体に広がったまま() {
+            let mut tab = pod_like_tab(Direction::Vertical);
+
+            tab.update_chunk(Rect::new(0, 0, 100, 100));
+
+            tab.activate_widget_by_id("widget-2");
+            tab.toggle_expansion();
+
+            tab.adjust_ratio(RATIO_STEP);
+
+            assert_eq!(chunk_of(&tab, 2), Rect::new(0, 0, 100, 100));
+
+            // 拡大を解除すると調整済みの比率が反映される
+            tab.toggle_expansion();
+
+            assert_eq!(chunk_of(&tab, 0).height, 35);
+        }
+
+        #[test]
+        fn 拡大解除後も調整済みの比率が維持される() {
+            let mut tab = pod_like_tab(Direction::Vertical);
+
+            tab.update_chunk(Rect::new(0, 0, 100, 100));
+
+            tab.activate_widget_by_id("widget-0");
+            tab.adjust_ratio(RATIO_STEP);
+
+            tab.toggle_expansion();
+            tab.toggle_expansion();
+
+            assert_eq!(chunk_of(&tab, 0).height, 55);
         }
     }
 }

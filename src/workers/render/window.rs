@@ -62,6 +62,7 @@ use crate::{
     ui::{
         dialog::{Dialog, DialogTheme},
         event::{CallbackFn, EventResult},
+        tab::RATIO_STEP,
         widget::{SelectedItem, WidgetTrait},
         Header,
         HeaderTheme,
@@ -192,6 +193,51 @@ impl WindowInit {
             KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT),
             toggle_split_direction,
         );
+
+        // アクティブなウィジェットをタブ全体に広げる
+        let toggle_expansion = move |w: &mut Window| {
+            logger!(info, "Toggle widget expansion");
+
+            w.active_tab_mut().toggle_expansion();
+
+            EventResult::Nop
+        };
+
+        let builder = builder.action('z', toggle_expansion);
+
+        // 分割比率の調整 (+/-: アクティブなウィジェット側を増減, 0: リセット)
+        let increase_ratio = move |w: &mut Window| {
+            w.active_tab_mut().adjust_ratio(RATIO_STEP);
+
+            EventResult::Nop
+        };
+
+        let decrease_ratio = move |w: &mut Window| {
+            w.active_tab_mut().adjust_ratio(-RATIO_STEP);
+
+            EventResult::Nop
+        };
+
+        let reset_ratio = move |w: &mut Window| {
+            w.active_tab_mut().reset_ratio();
+
+            EventResult::Nop
+        };
+
+        let builder = builder
+            .action('=', increase_ratio)
+            .action('+', increase_ratio)
+            .action(
+                KeyEvent::new(KeyCode::Char('+'), KeyModifiers::SHIFT),
+                increase_ratio,
+            )
+            .action('-', decrease_ratio)
+            .action('_', decrease_ratio)
+            .action(
+                KeyEvent::new(KeyCode::Char('_'), KeyModifiers::SHIFT),
+                decrease_ratio,
+            )
+            .action('0', reset_ratio);
 
         let builder = builder.action('q', fn_close).action(KeyCode::Esc, fn_close);
 
