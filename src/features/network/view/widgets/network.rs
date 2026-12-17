@@ -17,7 +17,10 @@ use crate::{
             NetworkLabelColumn,
         },
     },
-    kube::apis::networking::gateway::v1::{Gateway, HTTPRoute},
+    kube::apis::networking::gateway::{
+        v1::{Gateway, HTTPRoute},
+        v1alpha2::{GRPCRoute, TCPRoute, TLSRoute, UDPRoute},
+    },
     message::Message,
     ui::{
         event::EventResult,
@@ -144,6 +147,22 @@ fn on_select(tx: Sender<Message>) -> impl Fn(&mut Window, &TableItem) -> EventRe
             HTTPRoute::KIND => {
                 tx.send(NetworkRequest::HTTPRoute(request_data).into())
                     .expect("Failed to send NetworkRequest::HTTPRoute");
+            }
+            TLSRoute::KIND => {
+                tx.send(NetworkRequest::TLSRoute(request_data).into())
+                    .expect("Failed to send NetworkRequest::TLSRoute");
+            }
+            TCPRoute::KIND => {
+                tx.send(NetworkRequest::TCPRoute(request_data).into())
+                    .expect("Failed to send NetworkRequest::TCPRoute");
+            }
+            UDPRoute::KIND => {
+                tx.send(NetworkRequest::UDPRoute(request_data).into())
+                    .expect("Failed to send NetworkRequest::UDPRoute");
+            }
+            GRPCRoute::KIND => {
+                tx.send(NetworkRequest::GRPCRoute(request_data).into())
+                    .expect("Failed to send NetworkRequest::GRPCRoute");
             }
             _ => {
                 unreachable!()

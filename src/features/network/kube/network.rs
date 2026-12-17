@@ -26,7 +26,7 @@ use crate::{
     },
     kube::{
         apis::{
-            networking::gateway::{v1, v1beta1},
+            networking::gateway::{v1, v1alpha2, v1beta1},
             v1_table::Table,
         },
         table::{insert_ns, KubeTable, KubeTableRow},
@@ -78,6 +78,10 @@ enum TargetResource {
     NetworkPolicy,
     Gateway(GatewayVersion),
     HTTPRoute(HTTPRouteVersion),
+    TLSRoute,
+    TCPRoute,
+    UDPRoute,
+    GRPCRoute,
 }
 
 impl TargetResource {
@@ -99,6 +103,10 @@ impl TargetResource {
                     HTTPRouteVersion::V1Beta1 => v1beta1::HTTPRoute::KIND,
                 }
             }
+            Self::TLSRoute => v1alpha2::TLSRoute::KIND,
+            Self::TCPRoute => v1alpha2::TCPRoute::KIND,
+            Self::UDPRoute => v1alpha2::UDPRoute::KIND,
+            Self::GRPCRoute => v1alpha2::GRPCRoute::KIND,
         }
     }
 
@@ -112,6 +120,10 @@ impl TargetResource {
             Self::Gateway(GatewayVersion::V1Beta1) => v1beta1::Gateway::VERSION,
             Self::HTTPRoute(HTTPRouteVersion::V1) => v1::HTTPRoute::VERSION,
             Self::HTTPRoute(HTTPRouteVersion::V1Beta1) => v1beta1::HTTPRoute::VERSION,
+            Self::TLSRoute => v1alpha2::TLSRoute::VERSION,
+            Self::TCPRoute => v1alpha2::TCPRoute::VERSION,
+            Self::UDPRoute => v1alpha2::UDPRoute::VERSION,
+            Self::GRPCRoute => v1alpha2::GRPCRoute::VERSION,
         }
     }
 
@@ -138,6 +150,10 @@ impl TargetResource {
             Self::HTTPRoute(HTTPRouteVersion::V1Beta1) => {
                 v1beta1::HTTPRoute::url_path(&Default::default(), Some(ns))
             }
+            Self::TLSRoute => v1alpha2::TLSRoute::url_path(&Default::default(), Some(ns)),
+            Self::TCPRoute => v1alpha2::TCPRoute::url_path(&Default::default(), Some(ns)),
+            Self::UDPRoute => v1alpha2::UDPRoute::url_path(&Default::default(), Some(ns)),
+            Self::GRPCRoute => v1alpha2::GRPCRoute::url_path(&Default::default(), Some(ns)),
         };
 
         let path = match label_selector.filter(|s| !s.is_empty()) {
@@ -245,6 +261,39 @@ fn target_resources(api_resources: &ApiResources) -> Vec<TargetResource> {
         }
         None => {
             logger!(warn, "HTTPRoute is not found.");
+        }
+    }
+
+    // TCP/UDP/TLSRoute は v1alpha2 のみ、GRPCRoute は v1 が preferred でも
+    // v1alpha2 を serve するため、preferred ではなく v1alpha2 が存在するかで判定する
+    for (plural, target) in [
+        (
+            v1alpha2::TLSRoute::URL_PATH_SEGMENT,
+            TargetResource::TLSRoute,
+        ),
+        (
+            v1alpha2::TCPRoute::URL_PATH_SEGMENT,
+            TargetResource::TCPRoute,
+        ),
+        (
+            v1alpha2::UDPRoute::URL_PATH_SEGMENT,
+            TargetResource::UDPRoute,
+        ),
+        (
+            v1alpha2::GRPCRoute::URL_PATH_SEGMENT,
+            TargetResource::GRPCRoute,
+        ),
+    ] {
+        let is_served = api_resources.iter().any(|api| {
+            api.group() == v1alpha2::TLSRoute::GROUP
+                && api.name() == plural
+                && api.version() == "v1alpha2"
+        });
+
+        if is_served {
+            targets.push(target);
+        } else {
+            logger!(warn, "{} is not found.", plural);
         }
     }
 
@@ -537,6 +586,68 @@ mod tests {
             let actual = find_api_resource(&api_resources, "group1", "kind1");
 
             assert_eq!(actual, None);
+        }
+    }
+
+    mod target_resources {
+        use super::*;
+
+        use kube::discovery::Scope;
+
+        fn gateway_api_resource(name: &str, version: &str, preferred: bool) -> ApiResource {
+            ApiResource::Apis {
+                group: "gateway.networking.k8s.io".to_string(),
+                name: name.to_string(),
+                version: version.to_string(),
+                preferred_version: preferred,
+                scope: Scope::Namespaced,
+            }
+        }
+
+        fn target_kinds(targets: &[TargetResource]) -> Vec<&'static str> {
+            targets.iter().map(|t| t.as_str()).collect()
+        }
+
+        #[test]
+        fn v1alpha2がserveされていればpreferredでなくても対象になる() {
+            // Gateway API v1.7 のように v1 が preferred でも v1alpha2 が残っている構成
+            let api_resources = ApiResources::from([
+                gateway_api_resource("tcproutes", "v1", true),
+                gateway_api_resource("tcproutes", "v1alpha2", false),
+            ]);
+
+            let targets = target_resources(&api_resources);
+
+            assert!(target_kinds(&targets).contains(&v1alpha2::TCPRoute::KIND));
+        }
+
+        #[test]
+        fn v1alpha2がserveされていなければ対象にならない() {
+            // Gateway API v1.7 の grpcroutes は v1 のみ (v1alpha2 なし)
+            let api_resources =
+                ApiResources::from([gateway_api_resource("grpcroutes", "v1", true)]);
+
+            let targets = target_resources(&api_resources);
+
+            assert!(!target_kinds(&targets).contains(&v1alpha2::GRPCRoute::KIND));
+        }
+
+        #[test]
+        fn v1alpha2のルートがすべて検出される() {
+            let api_resources = ApiResources::from([
+                gateway_api_resource("tlsroutes", "v1alpha2", true),
+                gateway_api_resource("tcproutes", "v1alpha2", true),
+                gateway_api_resource("udproutes", "v1alpha2", true),
+                gateway_api_resource("grpcroutes", "v1alpha2", true),
+            ]);
+
+            let targets = target_resources(&api_resources);
+            let kinds = target_kinds(&targets);
+
+            assert!(kinds.contains(&v1alpha2::TLSRoute::KIND));
+            assert!(kinds.contains(&v1alpha2::TCPRoute::KIND));
+            assert!(kinds.contains(&v1alpha2::UDPRoute::KIND));
+            assert!(kinds.contains(&v1alpha2::GRPCRoute::KIND));
         }
     }
 }
