@@ -355,17 +355,25 @@ pub fn update_contents(
                 .find_widget_mut(API_DIALOG_ID)
                 .as_mut_multiple_select();
 
-            for api in apis {
-                let Ok(json) = serde_json::to_string(&api.resource) else {
-                    unreachable!()
-                };
+            let items = apis
+                .into_iter()
+                .map(|api| {
+                    let Ok(json) = serde_json::to_string(&api.resource) else {
+                        unreachable!()
+                    };
 
-                let metadata = BTreeMap::from([("key".into(), json)]);
+                    let metadata = BTreeMap::from([("key".into(), json)]);
 
-                let literal_item = LiteralItem::new(api.to_string(), Some(metadata));
+                    LiteralItem::new(api.to_string(), Some(metadata))
+                })
+                .collect();
 
-                w.select_item(&literal_item);
-            }
+            // The dialog's list may still hold the pre-switch context's
+            // items, so restore the selection wholesale regardless of the
+            // list contents. When opening the dialog later replaces the
+            // items with the fresh list, selection flags carry over for
+            // matching items.
+            w.replace_selected_items(items);
         }
 
         Kube::Api(ApiMessage::Response(res)) => {

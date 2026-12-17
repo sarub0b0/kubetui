@@ -427,6 +427,11 @@ impl<'a> SelectForm<'a> {
         self.update_widgets();
     }
 
+    pub fn replace_selected_items(&mut self, items: Vec<LiteralItem>) {
+        self.items.replace_selected(items);
+        self.update_widgets();
+    }
+
     pub fn unselect_all(&mut self) {
         self.items.unselect_all();
         self.update_widgets();
