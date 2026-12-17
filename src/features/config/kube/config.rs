@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, time};
+use std::collections::BTreeMap;
 
 use crate::{
     features::config::{message::ConfigResponse, ConfigColumn, ConfigColumnSpec, ConfigColumns},
@@ -32,6 +32,7 @@ pub struct ConfigPoller {
     shared_config_columns: SharedConfigColumns,
     shared_config_filter: SharedConfigFilter,
     kube_client: KubeClient,
+    poll_interval: std::time::Duration,
 }
 
 impl ConfigPoller {
@@ -41,6 +42,7 @@ impl ConfigPoller {
         shared_config_columns: SharedConfigColumns,
         shared_config_filter: SharedConfigFilter,
         kube_client: KubeClient,
+        poll_interval: std::time::Duration,
     ) -> Self {
         Self {
             tx,
@@ -48,6 +50,7 @@ impl ConfigPoller {
             shared_config_columns,
             shared_config_filter,
             kube_client,
+            poll_interval,
         }
     }
 }
@@ -55,15 +58,16 @@ impl ConfigPoller {
 #[async_trait]
 impl InfiniteWorker for ConfigPoller {
     async fn run(&self) {
-        let mut interval = tokio::time::interval(time::Duration::from_secs(1));
-
         let Self {
             tx,
             shared_target_namespaces,
             shared_config_columns,
             shared_config_filter,
             kube_client,
+            poll_interval,
         } = self;
+
+        let mut interval = tokio::time::interval(*poll_interval);
 
         loop {
             interval.tick().await;
