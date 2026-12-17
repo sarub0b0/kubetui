@@ -475,6 +475,7 @@ impl KubeController {
                 shared_node_columns.clone(),
                 shared_node_filter.clone(),
                 client.clone(),
+                node_config.highlight_rules.clone(),
             )
             .spawn();
 
