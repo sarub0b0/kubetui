@@ -4,6 +4,7 @@ use anyhow::Result;
 use crossbeam::channel::Receiver;
 
 use crate::{
+    error::NotifyError,
     features::{
         api_resources::message::{ApiMessage, ApiResponse},
         component_id::{
@@ -12,12 +13,14 @@ use crate::{
             CONFIG_RAW_DATA_WIDGET_ID,
             CONFIG_WIDGET_ID,
             CONTEXT_DIALOG_ID,
+            ERROR_DIALOG_ID,
             EVENT_WIDGET_ID,
             MULTIPLE_NAMESPACES_DIALOG_ID,
             NETWORK_DESCRIPTION_WIDGET_ID,
             NETWORK_WIDGET_ID,
             NODE_DETAIL_WIDGET_ID,
             NODE_WIDGET_ID,
+            NOTIFICATION_DIALOG_ID,
             POD_LOG_WIDGET_ID,
             POD_WIDGET_ID,
             SINGLE_NAMESPACE_DIALOG_ID,
@@ -92,7 +95,17 @@ pub fn window_action(window: &mut Window, rx: &Receiver<Message>) -> WindowActio
         Message::Kube(k) => return WindowAction::UpdateContents(k),
         Message::Error(err) => {
             logger!(error, "Error: {:?}", err);
-            window.set_status_error(err);
+            match err {
+                NotifyError::Action(err) => {
+                    window.show_action_error(ERROR_DIALOG_ID, &err);
+                }
+                NotifyError::Background(err) => {
+                    window.push_background_error(err);
+                    if window.opening_dialog_id() == Some(NOTIFICATION_DIALOG_ID) {
+                        window.refresh_notification_dialog(NOTIFICATION_DIALOG_ID);
+                    }
+                }
+            }
         }
     }
     WindowAction::Continue
@@ -432,51 +445,44 @@ pub fn update_contents(
                     }
                 }
 
-                Resource(res) => {
-                    match res {
-                        Ok(list) => {
-                            window.clear_widget_error(YAML_NAME_DIALOG_ID);
-                            if list.items.is_empty() {
-                                window.open_dialog(YAML_NOT_FOUND_DIALOG_ID);
-                            } else {
-                                window.open_dialog(YAML_NAME_DIALOG_ID);
+                Resource(list) => {
+                    window.clear_widget_error(YAML_NAME_DIALOG_ID);
+                    if list.items.is_empty() {
+                        window.open_dialog(YAML_NOT_FOUND_DIALOG_ID);
+                    } else {
+                        window.open_dialog(YAML_NAME_DIALOG_ID);
 
-                                let widget = window.find_widget_mut(YAML_NAME_DIALOG_ID);
+                        let widget = window.find_widget_mut(YAML_NAME_DIALOG_ID);
 
-                                let items = list
-                                    .items
-                                    .into_iter()
-                                    .map(
-                                        |YamlResourceListItem {
-                                             namespace,
-                                             name,
-                                             kind,
-                                             value,
-                                         }| {
-                                            let Ok(json) = serde_json::to_string(&kind) else {
-                                                unreachable!()
-                                            };
+                        let items = list
+                            .items
+                            .into_iter()
+                            .map(
+                                |YamlResourceListItem {
+                                     namespace,
+                                     name,
+                                     kind,
+                                     value,
+                                 }| {
+                                    let Ok(json) = serde_json::to_string(&kind) else {
+                                        unreachable!()
+                                    };
 
-                                            let metadata = BTreeMap::from([
-                                                ("namespace".to_string(), namespace),
-                                                ("name".to_string(), name),
-                                                ("key".into(), json),
-                                            ]);
+                                    let metadata = BTreeMap::from([
+                                        ("namespace".to_string(), namespace),
+                                        ("name".to_string(), name),
+                                        ("key".into(), json),
+                                    ]);
 
-                                            LiteralItem {
-                                                metadata: Some(metadata),
-                                                item: value,
-                                            }
-                                        },
-                                    )
-                                    .collect();
+                                    LiteralItem {
+                                        metadata: Some(metadata),
+                                        item: value,
+                                    }
+                                },
+                            )
+                            .collect();
 
-                                widget.update_widget_item(Item::Array(items));
-                            }
-                        }
-                        Err(e) => {
-                            window.set_widget_error(YAML_NAME_DIALOG_ID, &e);
-                        }
+                        widget.update_widget_item(Item::Array(items));
                     }
                 }
                 Yaml(res) => {

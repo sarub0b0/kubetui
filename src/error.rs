@@ -3,14 +3,38 @@
 
 use std::fmt;
 
-/// UI に通知するエラー情報
-#[derive(Debug, Clone)]
-pub struct NotifyError {
+/// Failure of an action explicitly triggered by the user, shown in a modal
+/// dialog until dismissed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionError {
+    pub source: ErrorSource,
+    pub summary: String,
+    pub details: String,
+}
+
+impl ActionError {
+    pub fn new(
+        source: ErrorSource,
+        summary: impl fmt::Display,
+        details: impl fmt::Display,
+    ) -> Self {
+        Self {
+            source,
+            summary: summary.to_string(),
+            details: details.to_string(),
+        }
+    }
+}
+
+/// Notification emitted in the background, shown on the status line and
+/// recorded in notification history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundError {
     pub source: ErrorSource,
     pub message: String,
 }
 
-impl NotifyError {
+impl BackgroundError {
     pub fn new(source: ErrorSource, message: impl fmt::Display) -> Self {
         Self {
             source,
@@ -26,8 +50,33 @@ impl NotifyError {
     }
 }
 
+/// Application-level error or notification sent to the UI via `Message::Error`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotifyError {
+    Action(ActionError),
+    Background(BackgroundError),
+}
+
+impl NotifyError {
+    pub fn action(
+        source: ErrorSource,
+        summary: impl fmt::Display,
+        details: impl fmt::Display,
+    ) -> Self {
+        Self::Action(ActionError::new(source, summary, details))
+    }
+
+    pub fn background(source: ErrorSource, message: impl fmt::Display) -> Self {
+        Self::Background(BackgroundError::new(source, message))
+    }
+
+    pub fn background_from_anyhow(source: ErrorSource, err: &anyhow::Error) -> Self {
+        Self::Background(BackgroundError::from_anyhow(source, err))
+    }
+}
+
 /// エラーの発生源
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorSource {
     /// Pod feature (一覧取得等)
     Pod,
@@ -73,18 +122,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn notify_error_new() {
-        let err = NotifyError::new(ErrorSource::Pod, "test error");
-        assert_eq!(err.message, "test error");
-        assert!(matches!(err.source, ErrorSource::Pod));
+    fn action_error_new() {
+        let err = ActionError::new(ErrorSource::Context, "Switch failed", "auth error");
+        assert_eq!(err.source, ErrorSource::Context);
+        assert_eq!(err.summary, "Switch failed");
+        assert_eq!(err.details, "auth error");
+
+        let wrapped = NotifyError::action(ErrorSource::Context, "Switch failed", "auth error");
+        assert_eq!(wrapped, NotifyError::Action(err));
     }
 
     #[test]
-    fn notify_error_from_anyhow() {
+    fn background_error_new() {
+        let err = BackgroundError::new(ErrorSource::Pod, "test error");
+        assert_eq!(err.message, "test error");
+        assert_eq!(err.source, ErrorSource::Pod);
+
+        let wrapped = NotifyError::background(ErrorSource::Pod, "test error");
+        assert_eq!(wrapped, NotifyError::Background(err));
+    }
+
+    #[test]
+    fn background_error_from_anyhow() {
         let anyhow_err = anyhow::anyhow!("root cause").context("operation failed");
-        let err = NotifyError::from_anyhow(ErrorSource::Worker, &anyhow_err);
+        let err = BackgroundError::from_anyhow(ErrorSource::Worker, &anyhow_err);
+        assert_eq!(err.source, ErrorSource::Worker);
         assert!(err.message.contains("operation failed"));
         assert!(err.message.contains("root cause"));
+
+        let wrapped = NotifyError::background_from_anyhow(ErrorSource::Worker, &anyhow_err);
+        assert_eq!(wrapped, NotifyError::Background(err));
     }
 
     #[test]
