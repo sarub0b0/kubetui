@@ -14,7 +14,16 @@ use crate::{
     features::pod::{message::PodMessage, PodColumn, PodColumnSpec, PodColumns},
     kube::{
         apis::v1_table::TableRow,
-        table::{get_resource_per_namespace, insert_ns, KubeTable, KubeTableRow},
+        table::{
+            get_resource_per_namespace_with_highlights,
+            insert_ns,
+            matched_highlight_style,
+            row_label_value,
+            HighlightRule,
+            HighlightTarget,
+            KubeTable,
+            KubeTableRow,
+        },
         KubeClient,
     },
     logger,
@@ -25,32 +34,28 @@ use crate::{
 
 #[derive(Debug, Clone)]
 pub struct PodConfig {
-    pub pod_highlight_rules: Vec<PodHighlightRule>,
+    pub highlight_rules: Vec<HighlightRule>,
     pub default_columns: Option<PodColumns>,
 }
 
 impl Default for PodConfig {
     fn default() -> Self {
         Self {
-            pod_highlight_rules: vec![
-                PodHighlightRule {
-                    status_regex: Regex::new(r"(Completed|Evicted)").expect("invalid regex"),
+            highlight_rules: vec![
+                HighlightRule {
+                    target: HighlightTarget::Column(PodColumn::Status.as_str().to_string()),
+                    regex: Regex::new(r"(Completed|Evicted)").expect("invalid regex"),
                     style: Style::default().fg(Color::DarkGray),
                 },
-                PodHighlightRule {
-                    status_regex: Regex::new(r"(BackOff|Err|Unknown)").expect("invalid regex"),
+                HighlightRule {
+                    target: HighlightTarget::Column(PodColumn::Status.as_str().to_string()),
+                    regex: Regex::new(r"(BackOff|Err|Unknown)").expect("invalid regex"),
                     style: Style::default().fg(Color::Red),
                 },
             ],
             default_columns: None,
         }
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct PodHighlightRule {
-    pub status_regex: Regex,
-    pub style: Style,
 }
 
 #[derive(Clone)]
@@ -122,14 +127,7 @@ pub(crate) fn build_row_cells(
                     row.cells[*i].to_string()
                 }
                 PodColumnSpec::Label { key, .. } => {
-                    row.object
-                        .as_ref()
-                        .and_then(|o| o.0.get("metadata"))
-                        .and_then(|m| m.get("labels"))
-                        .and_then(|l| l.get(key))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string()
+                    row_label_value(row, key).unwrap_or("").to_string()
                 }
             }
         })
@@ -179,11 +177,6 @@ impl PodPoller {
             .position(|s| matches!(s, PodColumnSpec::Builtin(PodColumn::Name)))
             .expect("Name column must be present in pod columns");
 
-        let status_index = pod_columns
-            .specs()
-            .iter()
-            .position(|s| matches!(s, PodColumnSpec::Builtin(PodColumn::Status)));
-
         let columns: Vec<&str> = pod_columns
             .specs()
             .iter()
@@ -212,26 +205,23 @@ impl PodPoller {
                 }
                 None => base_path,
             };
-            get_resource_per_namespace(
+
+            get_resource_per_namespace_with_highlights(
                 &self.kube_client,
                 path,
                 &columns,
-                move |row: &TableRow, indexes: &[usize]| {
+                &self.config.highlight_rules,
+                move |row: &TableRow, indexes: &[usize], highlight_indexes: &[Option<usize>]| {
                     let mut row_cells = build_row_cells(&pod_columns_specs, row, indexes);
 
                     let name = row_cells[name_index].clone();
 
-                    let color = if let Some(index) = status_index {
-                        let status = row_cells[index].as_str();
-
-                        self.config
-                            .pod_highlight_rules
-                            .iter()
-                            .find(|rule| rule.status_regex.is_match(status))
-                            .map(|rule| style_to_ansi(rule.style))
-                    } else {
-                        None
-                    };
+                    let color = matched_highlight_style(
+                        &self.config.highlight_rules,
+                        highlight_indexes,
+                        row,
+                    )
+                    .map(style_to_ansi);
 
                     if insert_ns {
                         row_cells.insert(0, ns.to_string())
