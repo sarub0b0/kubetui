@@ -21,6 +21,10 @@ impl k8s_openapi::Resource for Gateway {
     type Scope = NamespaceResourceScope;
 }
 
+impl k8s_openapi::ListableResource for Gateway {
+    const LIST_KIND: &'static str = "GatewayList";
+}
+
 #[derive(CustomResource, Serialize, Deserialize, Clone, Debug, Default)]
 #[kube(
     group = "gateway.networking.k8s.io",

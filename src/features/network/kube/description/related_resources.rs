@@ -3,10 +3,11 @@ use k8s_openapi::{List, ListableResource};
 use kube::Resource;
 use serde::de::DeserializeOwned;
 
-use crate::kube::KubeClientRequest;
+use crate::{kube::KubeClientRequest, logger};
 
 use self::{fetch::FetchClient, to_list_value::ToListValue};
 
+pub mod httproute;
 pub mod ingress;
 pub mod network_policy;
 pub mod pod;
@@ -36,6 +37,25 @@ impl<'a, C: KubeClientRequest> RelatedClient<'a, C> {
         let list = self.0.fetch().await?;
 
         Ok(list.filter_by_item(item))
+    }
+}
+
+/// Returns the fetched value, logging and returning `None` on failure.
+///
+/// Used for optional related resources such as Gateway API types: permission
+/// to list them is commonly restricted to a platform team, so a forbidden
+/// response must not fail the whole description — the section is omitted.
+pub(crate) fn omit_on_error<T>(result: Result<Option<T>>, resource: &str) -> Option<T> {
+    match result {
+        Ok(value) => value,
+        Err(e) => {
+            logger!(
+                warn,
+                "Failed to fetch {resource}, omitting it from the description: {e}"
+            );
+
+            None
+        }
     }
 }
 
