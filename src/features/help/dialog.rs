@@ -102,6 +102,27 @@ const LEFT_HELP_TEXT: &[HelpBlock] = &[
         ],
     },
     HelpBlock {
+        title: "Layout",
+        bindings: &[
+            KeyBindings {
+                keys: &["z"],
+                desc: "toggle widget expansion",
+            },
+            KeyBindings {
+                keys: &["+", "=", "-", "_"],
+                desc: "adjust split ratio",
+            },
+            KeyBindings {
+                keys: &["0"],
+                desc: "reset split ratio",
+            },
+            KeyBindings {
+                keys: &["Shift-S"],
+                desc: "toggle split direction",
+            },
+        ],
+    },
+    HelpBlock {
         title: "Remap Keys",
         bindings: &[
             KeyBindings {
