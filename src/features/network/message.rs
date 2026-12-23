@@ -39,6 +39,10 @@ pub enum NetworkRequest {
     NetworkPolicy(NetworkRequestTargetParams),
     Gateway(NetworkRequestTargetParams),
     HTTPRoute(NetworkRequestTargetParams),
+    TLSRoute(NetworkRequestTargetParams),
+    TCPRoute(NetworkRequestTargetParams),
+    UDPRoute(NetworkRequestTargetParams),
+    GRPCRoute(NetworkRequestTargetParams),
 }
 
 #[derive(Debug)]
@@ -68,6 +72,10 @@ impl NetworkRequest {
             Self::NetworkPolicy(data) => data,
             Self::Gateway(data) => data,
             Self::HTTPRoute(data) => data,
+            Self::TLSRoute(data) => data,
+            Self::TCPRoute(data) => data,
+            Self::UDPRoute(data) => data,
+            Self::GRPCRoute(data) => data,
         }
     }
 }

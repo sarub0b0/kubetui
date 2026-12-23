@@ -1,9 +1,14 @@
 mod gateway;
+mod grpcroute;
 mod httproute;
 mod ingress;
 mod network_policy;
 mod pod;
+mod route_common;
 mod service;
+mod tcproute;
+mod tlsroute;
+mod udproute;
 mod utils;
 
 #[allow(dead_code)]
@@ -22,11 +27,15 @@ use crate::{
 
 use self::{
     gateway::GatewayDescriptionWorker,
+    grpcroute::GRPCRouteDescriptionWorker,
     httproute::HTTPRouteDescriptionWorker,
     ingress::IngressDescriptionWorker,
     network_policy::NetworkPolicyDescriptionWorker,
     pod::PodDescriptionWorker,
     service::ServiceDescriptionWorker,
+    tcproute::TCPRouteDescriptionWorker,
+    tlsroute::TLSRouteDescriptionWorker,
+    udproute::UDPRouteDescriptionWorker,
 };
 
 use anyhow::Result;
@@ -105,6 +114,22 @@ where
             }
             NetworkRequest::HTTPRoute(_) => {
                 self.fetch_description::<HTTPRouteDescriptionWorker<C>>()
+                    .await
+            }
+            NetworkRequest::TLSRoute(_) => {
+                self.fetch_description::<TLSRouteDescriptionWorker<C>>()
+                    .await
+            }
+            NetworkRequest::TCPRoute(_) => {
+                self.fetch_description::<TCPRouteDescriptionWorker<C>>()
+                    .await
+            }
+            NetworkRequest::UDPRoute(_) => {
+                self.fetch_description::<UDPRouteDescriptionWorker<C>>()
+                    .await
+            }
+            NetworkRequest::GRPCRoute(_) => {
+                self.fetch_description::<GRPCRouteDescriptionWorker<C>>()
                     .await
             }
         };
