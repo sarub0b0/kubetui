@@ -419,6 +419,8 @@ When entering `?` or `help` in the log query form, the help dialog will be displ
 | limit:\<number>     | lim                  | Override the log buffer size for this query (e.g., `limit:5000`). Takes precedence over `logging.max_lines`.   |
 | \<resource>/\<name> |                      | Include Pods belonging to the specified resource in log retrieval target. Cannot be specified with label.      |
 
+`log:` and `!log:` regular expressions are matched against the visible text of each log line: ANSI escape sequences (colors, cursor movements, hyperlinks, etc.) and invisible control characters are removed before matching, so `^ERROR`, `failed$` and similar patterns behave as they appear on screen. Logs are still displayed with their original colors and formatting.
+
 Supported resources:
 
 | Resource    | Alias               |

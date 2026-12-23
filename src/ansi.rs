@@ -1,6 +1,9 @@
 #![allow(dead_code)]
 
 mod parser;
+mod strip;
+
+pub use strip::strip;
 
 use parser::parse;
 

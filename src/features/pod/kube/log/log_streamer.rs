@@ -17,6 +17,7 @@ use regex::Regex;
 use tokio::time;
 
 use crate::{
+    ansi::strip,
     kube::KubeClient,
     logger,
     workers::kube::{color::fg::Color, InfiniteWorker},
@@ -70,6 +71,36 @@ pub struct LogStreamerOptions {
     pub prefix_type: LogPrefixType,
     pub include_log: Option<Vec<Regex>>,
     pub exclude_log: Option<Vec<Regex>>,
+}
+
+impl LogStreamerOptions {
+    /// ログ行がフィルターにマッチする（表示対象になる）かどうかを返す。
+    ///
+    /// 見た目の文字列に対してマッチさせるため、マッチング前に ANSI
+    /// エスケープシーケンスと制御文字を取り除く。取り除いた文字列は
+    /// マッチングにだけ使い、表示には元の文字列を使う。
+    fn matches(&self, content: &str) -> bool {
+        if self.include_log.is_none() && self.exclude_log.is_none() {
+            return true;
+        }
+
+        let plain = strip(content);
+
+        let is_excluded = self
+            .exclude_log
+            .as_ref()
+            .is_some_and(|exclude| exclude.iter().any(|re| re.is_match(&plain)));
+
+        if is_excluded {
+            return false;
+        }
+
+        let Some(include) = &self.include_log else {
+            return true;
+        };
+
+        include.iter().any(|re| re.is_match(&plain))
+    }
 }
 
 #[derive(Clone)]
@@ -156,7 +187,7 @@ impl LogStreamer {
                         continue;
                     }
 
-                    if self.is_exclude(content) || !self.is_include(content) {
+                    if !self.options.matches(content) {
                         continue;
                     }
 
@@ -170,7 +201,7 @@ impl LogStreamer {
                 }
             }
 
-            if self.is_exclude(&line) || !self.is_include(&line) {
+            if !self.options.matches(&line) {
                 continue;
             }
 
@@ -181,21 +212,6 @@ impl LogStreamer {
         }
 
         Ok(())
-    }
-
-    fn is_exclude(&self, s: &str) -> bool {
-        self.options
-            .exclude_log
-            .as_ref()
-            .is_some_and(|exclude| exclude.iter().any(|re| re.is_match(s)))
-    }
-
-    fn is_include(&self, s: &str) -> bool {
-        let Some(include) = &self.options.include_log else {
-            return true;
-        };
-
-        include.iter().any(|include| include.is_match(s))
     }
 
     async fn send_started_message(&self) {
@@ -321,5 +337,102 @@ impl LogStreamer {
 
     fn container_name(&self) -> &str {
         &self.target.container_name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(include: Option<Vec<Regex>>, exclude: Option<Vec<Regex>>) -> LogStreamerOptions {
+        LogStreamerOptions {
+            prefix_type: LogPrefixType::default(),
+            include_log: include,
+            exclude_log: exclude,
+        }
+    }
+
+    fn regexes(patterns: &[&str]) -> Option<Vec<Regex>> {
+        Some(patterns.iter().map(|p| Regex::new(p).unwrap()).collect())
+    }
+
+    mod no_filter {
+        use super::*;
+
+        #[test]
+        fn フィルターがないときすべての行がマッチする() {
+            let opt = options(None, None);
+            assert!(opt.matches("any log line"));
+            assert!(opt.matches("\x1b[31mcolored\x1b[0m"));
+        }
+    }
+
+    mod include {
+        use super::*;
+
+        #[test]
+        fn プレーンな行にマッチする() {
+            let opt = options(regexes(&["ERROR"]), None);
+            assert!(opt.matches("ERROR: something failed"));
+            assert!(!opt.matches("INFO: all good"));
+        }
+
+        #[test]
+        fn エスケープシーケンスを含む行でも見た目どおりにマッチする() {
+            let opt = options(regexes(&["^ERROR"]), None);
+            assert!(opt.matches("\x1b[31mERROR\x1b[0m: Connection failed"));
+        }
+
+        #[test]
+        fn 行末のマッチがエスケープシーケンスに邪魔されない() {
+            let opt = options(regexes(&["failed$"]), None);
+            assert!(opt.matches("\x1b[31mERROR\x1b[0m: Connection failed"));
+        }
+
+        #[test]
+        fn 制御文字だけの行は空行としてマッチする() {
+            let opt = options(regexes(&["^$"]), None);
+            assert!(opt.matches("\x1b[31m\x1b[0m"));
+        }
+
+        #[test]
+        fn マッチしないとき表示対象にならない() {
+            let opt = options(regexes(&["^ERROR"]), None);
+            assert!(!opt.matches("\x1b[32mINFO\x1b[0m: everything fine"));
+        }
+    }
+
+    mod exclude {
+        use super::*;
+
+        #[test]
+        fn エスケープシーケンスを含む行でも見た目どおりに除外する() {
+            let opt = options(None, regexes(&["DEBUG"]));
+            assert!(!opt.matches("\x1b[36mDEBUG\x1b[0m: noisy"));
+            assert!(opt.matches("\x1b[31mERROR\x1b[0m: important"));
+        }
+
+        #[test]
+        fn includeよりexcludeが優先される() {
+            let opt = options(regexes(&["ERROR"]), regexes(&["verbose"]));
+            assert!(!opt.matches("\x1b[31mERROR\x1b[0m: verbose mode on"));
+            assert!(opt.matches("\x1b[31mERROR\x1b[0m: plain failure"));
+        }
+    }
+
+    mod control_characters {
+        use super::*;
+
+        #[test]
+        fn 制御文字がマッチを邪魔しない() {
+            let opt = options(regexes(&["^ERROR"]), None);
+            assert!(opt.matches("\x07ERROR: bell before"));
+        }
+
+        #[test]
+        fn oscシーケンスがマッチを邪魔しない() {
+            let opt = options(regexes(&["^ERROR"]), None);
+            assert!(opt.matches("\x1b]0;title\x07ERROR: osc before"));
+        }
     }
 }
