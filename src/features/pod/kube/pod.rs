@@ -61,6 +61,7 @@ pub struct PodPoller {
     shared_pod_filter: SharedPodFilter,
     kube_client: KubeClient,
     config: PodConfig,
+    poll_interval: std::time::Duration,
 }
 
 impl PodPoller {
@@ -71,6 +72,7 @@ impl PodPoller {
         shared_pod_filter: SharedPodFilter,
         kube_client: KubeClient,
         config: PodConfig,
+        poll_interval: std::time::Duration,
     ) -> Self {
         Self {
             tx,
@@ -79,6 +81,7 @@ impl PodPoller {
             shared_pod_filter,
             kube_client,
             config,
+            poll_interval,
         }
     }
 }
@@ -86,7 +89,7 @@ impl PodPoller {
 #[async_trait]
 impl InfiniteWorker for PodPoller {
     async fn run(&self) {
-        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(1));
+        let mut interval = tokio::time::interval(self.poll_interval);
 
         let Self { tx, .. } = self;
 

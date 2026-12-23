@@ -1,5 +1,3 @@
-use std::time;
-
 use anyhow::Result;
 use async_trait::async_trait;
 use crossbeam::channel::Sender;
@@ -48,6 +46,7 @@ pub struct EventPoller {
     shared_target_namespaces: SharedTargetNamespaces,
     kube_client: KubeClient,
     config: EventConfig,
+    poll_interval: std::time::Duration,
 }
 
 impl EventPoller {
@@ -56,12 +55,14 @@ impl EventPoller {
         shared_target_namespaces: SharedTargetNamespaces,
         kube_client: KubeClient,
         config: EventConfig,
+        poll_interval: std::time::Duration,
     ) -> Self {
         Self {
             tx,
             shared_target_namespaces,
             kube_client,
             config,
+            poll_interval,
         }
     }
 }
@@ -74,9 +75,10 @@ impl InfiniteWorker for EventPoller {
             shared_target_namespaces,
             kube_client,
             config,
+            poll_interval,
         } = self;
 
-        let mut interval = tokio::time::interval(time::Duration::from_millis(1000));
+        let mut interval = tokio::time::interval(*poll_interval);
 
         loop {
             interval.tick().await;
