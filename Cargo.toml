@@ -55,7 +55,7 @@ indoc = "2.0.5"
 flate2 = "1.0.30"
 strum = { version = "0.28.0", features = ["derive"] }
 paste = "1.0.14"
-figment = { version = "0.10.19", features = ["yaml", "env"] }
+figment = { version = "0.11.0", features = ["yaml", "env"] }
 bitflags = "2.6.0"
 dirs = "7.0.0"
 nom-language = "0.1.0"
@@ -75,4 +75,4 @@ mockall = "0.15.0"
 mockall_double = "0.3.1"
 tokio = { version = "1.37.0", features = ["rt", "rt-multi-thread", "macros"] }
 rstest = "0.29.0"
-figment = { version = "0.10.19", features = ["yaml", "env", "test"] }
+figment = { version = "0.11.0", features = ["yaml", "env", "test"] }
